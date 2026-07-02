@@ -32,9 +32,12 @@ class QueryService:
             # 2. Генерация ответа
             raw_answer, search_results = self.rag.generate_response(query, user_id=user_id)
 
-            # 3. Валидация ответа
+            # 3. Сохраняем контексты поиска в валидатор для истории диалога
             context_for_validation = "\n\n---\n\n".join([doc["text"] for doc in search_results])
-            is_valid, _ = self.validator.validate(raw_answer, context_for_validation)
+            self.validator.add_search_context(user_id, context_for_validation)
+
+            # 4. Валидация ответа против всей истории диалога
+            is_valid, _ = self.validator.validate(raw_answer, context_for_validation, user_id=user_id)
 
             if is_valid:
                 answer = raw_answer
@@ -47,7 +50,7 @@ class QueryService:
 
         response_time_ms = int((time.time() - start_time) * 1000)
 
-        # 4. Логирование
+        # 5. Логирование
         self.logger.log_interaction(
             query=query,
             response=answer,
@@ -56,13 +59,14 @@ class QueryService:
             username=username,
             from_cache=from_cache,
             response_time_ms=response_time_ms,
-            is_valid=is_valid  # Добавляем флаг валидности в лог
+            is_valid=is_valid
         )
 
         return answer
 
     def clear_user_memory(self, user_id: str):
         self.rag.clear_memory(user_id)
+        self.validator.clear_user_context(user_id)
 
     def get_statistics(self) -> dict:
         return self.logger.get_stats()

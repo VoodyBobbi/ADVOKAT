@@ -16,8 +16,11 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 MODEL_NAME = os.getenv("MODEL_NAME", "gemma3:4b")
 # Модель для создания эмбеддингов (векторный поиск)
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "nomic-embed-text")
-# Модель для переранжирования (rerank)
-RERANK_MODEL = os.getenv("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+# ПРИМЕЧАНИЕ: Переранжирование результатов (rerank) не реализовано.
+# Вместо CrossEncoder используется простое взвешенное суммирование скоров.
+# Для реального rerank'а нужно установить sentence-transformers и использовать CrossEncoder.
+# Сейчас это не критично - система работает с простым взвешиванием.
 
 # --- Адреса ---
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")

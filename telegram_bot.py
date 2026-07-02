@@ -81,8 +81,15 @@ async def _daily_export(app: Application):
         await asyncio.sleep((next_midnight - now).total_seconds())
         service = app.bot_data.get("service")
         if service:
-            yesterday = date.today() - timedelta(days=1)
-            service.logger.export_daily_csv(for_date=yesterday)
+            try:
+                yesterday = date.today() - timedelta(days=1)
+                result = service.logger.export_daily_csv(for_date=yesterday)
+                if result:
+                    logger.info(f"✅ Логи за {yesterday} экспортированы: {result}")
+                else:
+                    logger.info(f"⚠️ Нет логов для экспорта за {yesterday}")
+            except Exception as e:
+                logger.error(f"❌ Ошибка при экспорте логов: {e}", exc_info=True)
 
 
 # ──────────────────────────────────────────────
@@ -111,6 +118,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     service = context.bot_data["service"]
     state = _user_state.get(user_id)
 
+    # ── Специальные команды ──
+    if query.lower() == "/clear":
+        service.clear_user_memory(user_id)
+        _user_state[user_id] = None
+        await update.message.reply_text("Память очищена. Начнём заново. Опишите вашу ситуацию.")
+        return
+
     # ── Возвращающийся пользователь ждёт выбора ──
     if state == "awaiting":
         low = query.lower()
@@ -121,7 +135,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         else:
             # Любой другой ответ = новая ситуация
-            service.rag.clear_memory(user_id)
+            service.clear_user_memory(user_id)
             _user_state[user_id] = "active"
             await update.message.reply_text("Понял. Опишите новую ситуацию.")
         return

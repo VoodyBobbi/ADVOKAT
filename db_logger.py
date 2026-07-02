@@ -46,7 +46,7 @@ class DatabaseLogger:
     def log_interaction(self, query: str, response: str, source: str = "console",
                         user_id: Optional[str] = None, username: Optional[str] = None,
                         from_cache: bool = False, response_time_ms: Optional[int] = None,
-                        is_valid: Optional[bool] = None) -> None:
+                        is_valid: Optional[bool] = None, search_score: Optional[float] = None) -> None:
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         timestamp = datetime.now().isoformat()
@@ -95,3 +95,43 @@ class DatabaseLogger:
         rows = cursor.fetchall()
         conn.close()
         return rows
+
+    def export_daily_csv(self, for_date=None, output_dir: str = ".") -> str:
+        """Экспортирует логи за конкретную дату в CSV."""
+        from datetime import datetime, date
+
+        if for_date is None:
+            for_date = date.today()
+        elif isinstance(for_date, datetime):
+            for_date = for_date.date()
+
+        # Формируем дату в формате YYYY-MM-DD
+        date_str = for_date.isoformat()
+
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        # Выбираем логи за нужный день
+        cursor.execute("""
+            SELECT * FROM logs 
+            WHERE DATE(timestamp) = ? 
+            ORDER BY timestamp DESC
+        """, (date_str,))
+
+        rows = cursor.fetchall()
+        headers = [description[0] for description in cursor.description]
+        conn.close()
+
+        if not rows:
+            return None  # Нет логов за этот день
+
+        # Формируем имя файла
+        output_path = f"{output_dir}/logs_{date_str}.csv"
+
+        with open(output_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(headers)
+            writer.writerows(rows)
+
+        return output_path
+

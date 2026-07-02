@@ -17,9 +17,9 @@ def initialize_system() -> QueryService:
 
     # 1. Инициализация компонентов
     index_manager = DocumentIndexManager()
-    rag = RAGAssistant(index_manager)
+    logger = DatabaseLogger()  # Инициализируем логгер РАНЬШЕ
+    rag = RAGAssistant(index_manager, db_logger=logger)  # Передаем db_logger!
     cache = ResponseCache()
-    logger = DatabaseLogger()
     validator = Validator()
 
     # 2. Проверка и индексация документов

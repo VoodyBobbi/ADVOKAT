@@ -14,6 +14,7 @@ from typing import List, Dict, Optional, Tuple
 from pathlib import Path
 from docx import Document
 import numpy as np
+import pickle
 
 from config import (
     CHROMA_PATH, DOCS_PATH, OLLAMA_EMBED_URL, EMBEDDING_MODEL,
@@ -21,10 +22,17 @@ from config import (
     HYBRID_SEARCH_BM25_TOP_K, RERANK_TOP_K
 )
 
+# Пороги релевантности - для фильтрации слабых совпадений
+MIN_VECTOR_RELEVANCE_SCORE = 0.35  # Минимум для вектор-поиска
+MIN_BM25_RELEVANCE_SCORE = 0.15    # Минимум для BM25
+MIN_COMBINED_SCORE = 0.25          # Минимум для комбинированного скора
+
 logger = logging.getLogger(__name__)
 
 
 class DocumentIndexManager:
+    BM25_CACHE_FILE = Path(CHROMA_PATH) / ".bm25_cache.pkl"  # Кеш BM25-индекса
+
     def __init__(self, collection_name: str = "legal_docs"):
         logger.info("Инициализация менеджера индексов...")
         self.client = chromadb.PersistentClient(
@@ -42,7 +50,11 @@ class DocumentIndexManager:
         )
         self.bm25_index = None
         self.all_docs: Dict[str, Dict] = {}
-        self._build_bm25()
+
+        # Пытаемся загрузить кешированный индекс
+        if not self._load_bm25_cache():
+            self._build_bm25()
+
         logger.info(f"Менеджер готов (чанков: {self.collection.count()}, BM25: {len(self.all_docs)})")
 
     def _build_bm25(self):
@@ -56,20 +68,66 @@ class DocumentIndexManager:
         self.bm25_index = BM25Okapi(corpus)
         logger.info(f"BM25 построен за {time.perf_counter() - t0:.2f}с ({len(self.all_docs)} документов)")
 
+        # Сохраняем кеш для быстрой загрузки в следующий раз
+        self._save_bm25_cache()
+
+    def _save_bm25_cache(self):
+        """Сохраняет BM25-индекс в кеш-файл."""
+        try:
+            cache_data = {
+                "bm25_index": self.bm25_index,
+                "all_docs": self.all_docs
+            }
+            with open(self.BM25_CACHE_FILE, "wb") as f:
+                pickle.dump(cache_data, f)
+            logger.info(f"BM25-кеш сохранен в {self.BM25_CACHE_FILE}")
+        except Exception as e:
+            logger.warning(f"Не удалось сохранить BM25-кеш: {e}")
+
+    def _load_bm25_cache(self) -> bool:
+        """Загружает BM25-индекс из кеша. Возвращает True если успешно."""
+        try:
+            if not self.BM25_CACHE_FILE.exists():
+                return False
+
+            with open(self.BM25_CACHE_FILE, "rb") as f:
+                cache_data = pickle.load(f)
+
+            self.bm25_index = cache_data.get("bm25_index")
+            self.all_docs = cache_data.get("all_docs", {})
+
+            if self.bm25_index and self.all_docs:
+                logger.info(f"BM25-индекс загружен из кеша ({len(self.all_docs)} документов)")
+                return True
+            return False
+        except Exception as e:
+            logger.warning(f"Не удалось загрузить BM25-кеш: {e}")
+            return False
+
     # ──────────────────────────────────────────────
     # Поиск с профилированием
     # ──────────────────────────────────────────────
 
-    def search(self, query: str) -> List[Dict]:
+    def search(self, query: str, cumulative_context: str = None) -> List[Dict]:
+        """
+        Поиск по запросу с опциональным кумулятивным контекстом.
+        Если cumulative_context передан (история диалога), ищет по объединённому тексту.
+        С фильтрацией по порогам релевантности.
+        """
         if self.collection.count() == 0:
             return []
 
+        # Если есть контекст диалога, объединяем с текущим запросом
+        search_query = query
+        if cumulative_context:
+            search_query = f"{cumulative_context}\n\n{query}"
+
         t0 = time.perf_counter()
-        vector_scores = self._vector_search(query)
+        vector_scores = self._vector_search(search_query)
         t_vec = time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        bm25_scores = self._bm25_search(query)
+        bm25_scores = self._bm25_search(search_query)
         t_bm25 = time.perf_counter() - t0
 
         logger.info(f"Поиск: Chroma={t_vec:.3f}с, BM25={t_bm25:.3f}с")
@@ -79,7 +137,15 @@ class DocumentIndexManager:
             id_: 0.6 * vector_scores.get(id_, 0.0) + 0.4 * bm25_scores.get(id_, 0.0)
             for id_ in all_ids
         }
-        top_ids = sorted(combined, key=lambda x: combined[x], reverse=True)[:RERANK_TOP_K]
+
+        # Фильтруем по порогу релевантности
+        relevant_ids = [id_ for id_ in combined if combined[id_] >= MIN_COMBINED_SCORE]
+
+        if not relevant_ids:
+            logger.warning(f"Поиск вернул результаты ниже порога {MIN_COMBINED_SCORE}")
+            return []
+
+        top_ids = sorted(relevant_ids, key=lambda x: combined[x], reverse=True)[:RERANK_TOP_K]
 
         return [
             {
@@ -149,7 +215,7 @@ class DocumentIndexManager:
             self._index_file(file_path)
 
         if new_files_found:
-            self._build_bm25()
+            self._build_bm25()  # Пересчитываем и кешируем
         else:
             logger.info("Новых документов нет — индексация не нужна")
 
