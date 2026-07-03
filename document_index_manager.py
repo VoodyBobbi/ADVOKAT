@@ -3,8 +3,16 @@
 Гибридный поиск: ChromaDB (вектор) + BM25 (ключевые слова).
 Профилирование: замер времени каждого компонента.
 Валидация: проверка документов перед индексацией.
+
+ЧАНКОВАНИЕ ПО СТАТЬЯМ (не по символам):
+Текст режется по границам "Статья N", а не произвольными кусками по 900 символов.
+Раньше символьное разбиение иногда разрывало статью посередине предложения,
+из-за чего номер статьи и её текст попадали в РАЗНЫЕ чанки — это било по
+качеству поиска и создавало ложные срабатывания валидатора (модель называла
+статью верно, а текста с этим номером в найденном чанке физически не было).
 """
 import logging
+import re
 import time
 import chromadb
 from chromadb.config import Settings
@@ -23,15 +31,19 @@ from config import (
 )
 
 # Пороги релевантности - для фильтрации слабых совпадений
-MIN_VECTOR_RELEVANCE_SCORE = 0.35  # Минимум для вектор-поиска
-MIN_BM25_RELEVANCE_SCORE = 0.15    # Минимум для BM25
-MIN_COMBINED_SCORE = 0.25          # Минимум для комбинированного скора
+MIN_COMBINED_SCORE = 0.25
+
+# Максимальный размер одного чанка в символах. Большинство статей УК РФ
+# укладываются в этот размер целиком. Статьи длиннее (например 228, 158
+# со всеми частями) безопасно разрезаются дальше, но с сохранением
+# заголовка "Статья N" в начале каждого куска.
+MAX_CHUNK_SIZE = 1500
 
 logger = logging.getLogger(__name__)
 
 
 class DocumentIndexManager:
-    BM25_CACHE_FILE = Path(CHROMA_PATH) / ".bm25_cache.pkl"  # Кеш BM25-индекса
+    BM25_CACHE_FILE = Path(CHROMA_PATH) / ".bm25_cache.pkl"
 
     def __init__(self, collection_name: str = "legal_docs"):
         logger.info("Инициализация менеджера индексов...")
@@ -51,7 +63,6 @@ class DocumentIndexManager:
         self.bm25_index = None
         self.all_docs: Dict[str, Dict] = {}
 
-        # Пытаемся загрузить кешированный индекс
         if not self._load_bm25_cache():
             self._build_bm25()
 
@@ -67,35 +78,25 @@ class DocumentIndexManager:
         corpus = [doc["text"].split() for doc in self.all_docs.values()]
         self.bm25_index = BM25Okapi(corpus)
         logger.info(f"BM25 построен за {time.perf_counter() - t0:.2f}с ({len(self.all_docs)} документов)")
-
-        # Сохраняем кеш для быстрой загрузки в следующий раз
         self._save_bm25_cache()
 
     def _save_bm25_cache(self):
-        """Сохраняет BM25-индекс в кеш-файл."""
         try:
-            cache_data = {
-                "bm25_index": self.bm25_index,
-                "all_docs": self.all_docs
-            }
+            cache_data = {"bm25_index": self.bm25_index, "all_docs": self.all_docs}
             with open(self.BM25_CACHE_FILE, "wb") as f:
                 pickle.dump(cache_data, f)
-            logger.info(f"BM25-кеш сохранен в {self.BM25_CACHE_FILE}")
+            logger.info(f"BM25-кеш сохранён в {self.BM25_CACHE_FILE}")
         except Exception as e:
             logger.warning(f"Не удалось сохранить BM25-кеш: {e}")
 
     def _load_bm25_cache(self) -> bool:
-        """Загружает BM25-индекс из кеша. Возвращает True если успешно."""
         try:
             if not self.BM25_CACHE_FILE.exists():
                 return False
-
             with open(self.BM25_CACHE_FILE, "rb") as f:
                 cache_data = pickle.load(f)
-
             self.bm25_index = cache_data.get("bm25_index")
             self.all_docs = cache_data.get("all_docs", {})
-
             if self.bm25_index and self.all_docs:
                 logger.info(f"BM25-индекс загружен из кеша ({len(self.all_docs)} документов)")
                 return True
@@ -109,15 +110,9 @@ class DocumentIndexManager:
     # ──────────────────────────────────────────────
 
     def search(self, query: str, cumulative_context: str = None) -> List[Dict]:
-        """
-        Поиск по запросу с опциональным кумулятивным контекстом.
-        Если cumulative_context передан (история диалога), ищет по объединённому тексту.
-        С фильтрацией по порогам релевантности.
-        """
         if self.collection.count() == 0:
             return []
 
-        # Если есть контекст диалога, объединяем с текущим запросом
         search_query = query
         if cumulative_context:
             search_query = f"{cumulative_context}\n\n{query}"
@@ -138,9 +133,7 @@ class DocumentIndexManager:
             for id_ in all_ids
         }
 
-        # Фильтруем по порогу релевантности
         relevant_ids = [id_ for id_ in combined if combined[id_] >= MIN_COMBINED_SCORE]
-
         if not relevant_ids:
             logger.warning(f"Поиск вернул результаты ниже порога {MIN_COMBINED_SCORE}")
             return []
@@ -157,10 +150,7 @@ class DocumentIndexManager:
         ]
 
     def _vector_search(self, query: str) -> Dict[str, float]:
-        results = self.collection.query(
-            query_texts=[query],
-            n_results=HYBRID_SEARCH_VECTOR_TOP_K
-        )
+        results = self.collection.query(query_texts=[query], n_results=HYBRID_SEARCH_VECTOR_TOP_K)
         if not results["ids"]:
             return {}
         return {
@@ -185,7 +175,6 @@ class DocumentIndexManager:
     # ──────────────────────────────────────────────
 
     def add_documents(self):
-        """Проверяет папку docs/ при каждом запуске. Индексирует только новые файлы."""
         docs_path = Path(DOCS_PATH)
         if not docs_path.exists():
             logger.warning(f"Папка {DOCS_PATH}/ не найдена")
@@ -205,7 +194,6 @@ class DocumentIndexManager:
                 logger.info(f"{file_path.stem} — уже в базе, пропускаем")
                 continue
 
-            # Валидация перед индексацией
             ok, reason = self._validate_docx(file_path)
             if not ok:
                 logger.error(f"Пропускаем {file_path.name}: {reason}")
@@ -215,12 +203,11 @@ class DocumentIndexManager:
             self._index_file(file_path)
 
         if new_files_found:
-            self._build_bm25()  # Пересчитываем и кешируем
+            self._build_bm25()
         else:
             logger.info("Новых документов нет — индексация не нужна")
 
     def _validate_docx(self, file_path: Path) -> Tuple[bool, str]:
-        """Проверяет файл перед индексацией."""
         if not file_path.exists():
             return False, "файл не существует"
         if file_path.stat().st_size == 0:
@@ -240,7 +227,7 @@ class DocumentIndexManager:
 
         text = self._load_docx(str(file_path))
         chunks = self._create_chunks(text)
-        logger.info(f"  {len(chunks)} чанков, пачками по {EMBED_BATCH_SIZE}...")
+        logger.info(f"  {len(chunks)} чанков (по статьям), пачками по {EMBED_BATCH_SIZE}...")
 
         for batch_start in range(0, len(chunks), EMBED_BATCH_SIZE):
             batch = chunks[batch_start:batch_start + EMBED_BATCH_SIZE]
@@ -254,13 +241,54 @@ class DocumentIndexManager:
                 return
 
         elapsed = time.perf_counter() - t0
-        logger.info(f"✓ {source_name} добавлен за {elapsed:.1f}с")
+        logger.info(f"✓ {source_name} добавлен за {elapsed:.1f}с ({len(chunks)} статей/чанков)")
 
     def _load_docx(self, file_path: str) -> str:
         doc = Document(file_path)
         return "\n".join([p.text for p in doc.paragraphs if p.text.strip()])
 
-    def _create_chunks(self, text: str, chunk_size: int = 900, overlap: int = 100) -> List[str]:
+    # ──────────────────────────────────────────────
+    # ЧАНКОВАНИЕ ПО СТАТЬЯМ
+    # ──────────────────────────────────────────────
+
+    def _create_chunks(self, text: str, max_chunk_size: int = MAX_CHUNK_SIZE) -> List[str]:
+        """
+        Разбивает текст по границам 'Статья N' — каждый чанк это ОДНА статья
+        целиком (короткие статьи не объединяются друг с другом — так каждый
+        эмбеддинг представляет ровно одну правовую норму, без размытия
+        смысла соседними статьями). Номер статьи и её текст всегда в одном
+        чанке — это устраняет ложные срабатывания валидатора на галлюцинации.
+        """
+        parts = re.split(r'(?=(?:^|\n)\s*Статья\s+\d+)', text)
+        parts = [p.strip() for p in parts if p.strip()]
+
+        if len(parts) <= 1:
+            # В документе не нашлось разметки "Статья N" — не УК-подобный
+            # формат, используем запасное посимвольное разбиение.
+            logger.warning("Заголовки 'Статья N' не найдены, использую посимвольное разбиение")
+            return self._create_chunks_by_chars(text)
+
+        chunks: List[str] = []
+        for part in parts:
+            if len(part) <= max_chunk_size:
+                # Статья целиком помещается в чанк — оставляем как есть.
+                chunks.append(part)
+            else:
+                # Длинная статья (например, со многими частями) — режем её,
+                # но сохраняем заголовок статьи в начале каждого куска,
+                # чтобы номер статьи никогда не терялся.
+                header_match = re.match(r'((?:^|\n)\s*Статья\s+\d+[^\n]*)', part)
+                header = header_match.group(1).strip() if header_match else ""
+                sub_chunks = self._create_chunks_by_chars(part, chunk_size=max_chunk_size, overlap=150)
+                for i, sub in enumerate(sub_chunks):
+                    if i > 0 and header and header not in sub:
+                        sub = f"{header} (продолжение)\n{sub}"
+                    chunks.append(sub)
+
+        return chunks
+
+    def _create_chunks_by_chars(self, text: str, chunk_size: int = 900, overlap: int = 100) -> List[str]:
+        """Запасное посимвольное разбиение — только для длинных статей или документов без разметки."""
         chunks, start = [], 0
         while start < len(text):
             chunk = text[start:start + chunk_size].strip()

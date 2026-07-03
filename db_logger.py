@@ -1,13 +1,17 @@
 """
 Логирование всех взаимодействий с ботом в SQLite.
+Все CSV-экспорты (ручные и ежедневные) складываются в папку logs/ —
+она создаётся автоматически, если её ещё нет.
 """
 import sqlite3
 import csv
-from datetime import datetime
+from datetime import datetime, date
 from typing import Optional
 from pathlib import Path
 
 from config import DB_PATH
+
+LOGS_DIR = Path("logs")
 
 
 class DatabaseLogger:
@@ -18,11 +22,10 @@ class DatabaseLogger:
     def _init_database(self) -> None:
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
-        # Добавляем новую колонку is_valid
         try:
             cursor.execute("ALTER TABLE logs ADD COLUMN is_valid INTEGER")
         except sqlite3.OperationalError:
-            pass  # Колонка уже существует
+            pass
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS logs (
@@ -46,7 +49,7 @@ class DatabaseLogger:
     def log_interaction(self, query: str, response: str, source: str = "console",
                         user_id: Optional[str] = None, username: Optional[str] = None,
                         from_cache: bool = False, response_time_ms: Optional[int] = None,
-                        is_valid: Optional[bool] = None, search_score: Optional[float] = None) -> None:
+                        is_valid: Optional[bool] = None) -> None:
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         timestamp = datetime.now().isoformat()
@@ -72,66 +75,70 @@ class DatabaseLogger:
         }
         conn.close()
         return stats
-    
-    # ... (остальные методы без изменений)
-    def export_to_csv(self, output_path: str = "logs_export.csv") -> str:
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM logs ORDER BY timestamp DESC")
-        rows = cursor.fetchall()
-        headers = [description[0] for description in cursor.description]
-        conn.close()
-
-        with open(output_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(headers)
-            writer.writerows(rows)
-        return output_path
 
     def get_history(self, user_id: str, limit: int = 20) -> list:
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
-        cursor.execute("SELECT query, response, timestamp FROM logs WHERE user_id = ? ORDER BY timestamp DESC LIMIT ?", (user_id, limit))
+        cursor.execute(
+            "SELECT query, response, timestamp FROM logs WHERE user_id = ? ORDER BY timestamp DESC LIMIT ?",
+            (user_id, limit)
+        )
         rows = cursor.fetchall()
         conn.close()
         return rows
 
-    def export_daily_csv(self, for_date=None, output_dir: str = ".") -> str:
-        """Экспортирует логи за конкретную дату в CSV."""
-        from datetime import datetime, date
+    def export_to_csv(self, output_path: str = None) -> str:
+        """Полный экспорт всех логов. По умолчанию сохраняет в logs/logs_export.csv."""
+        LOGS_DIR.mkdir(exist_ok=True)
+        path = output_path or str(LOGS_DIR / "logs_export.csv")
+
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM logs ORDER BY timestamp DESC")
+        rows = cursor.fetchall()
+        headers = [d[0] for d in cursor.description]
+        conn.close()
+
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(headers)
+            writer.writerows(rows)
+        return path
+
+    def export_daily_csv(self, for_date=None, output_dir: str = None) -> Optional[str]:
+        """
+        Экспортирует логи за конкретную дату в CSV.
+        Файл: logs/logs_YYYY-MM-DD.csv — папка создаётся автоматически,
+        если её ещё нет (раньше файл сохранялся прямо в корень проекта).
+        """
+        out_dir = Path(output_dir) if output_dir else LOGS_DIR
+        out_dir.mkdir(parents=True, exist_ok=True)
 
         if for_date is None:
             for_date = date.today()
         elif isinstance(for_date, datetime):
             for_date = for_date.date()
 
-        # Формируем дату в формате YYYY-MM-DD
         date_str = for_date.isoformat()
 
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
-
-        # Выбираем логи за нужный день
         cursor.execute("""
-            SELECT * FROM logs 
-            WHERE DATE(timestamp) = ? 
+            SELECT * FROM logs
+            WHERE DATE(timestamp) = ?
             ORDER BY timestamp DESC
         """, (date_str,))
-
         rows = cursor.fetchall()
-        headers = [description[0] for description in cursor.description]
+        headers = [d[0] for d in cursor.description]
         conn.close()
 
         if not rows:
-            return None  # Нет логов за этот день
+            return None
 
-        # Формируем имя файла
-        output_path = f"{output_dir}/logs_{date_str}.csv"
-
+        output_path = str(out_dir / f"logs_{date_str}.csv")
         with open(output_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(headers)
             writer.writerows(rows)
 
         return output_path
-

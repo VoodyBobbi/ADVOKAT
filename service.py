@@ -1,11 +1,14 @@
 """
 Сервисный слой — «мозг» приложения.
 """
+import logging
 import time
 from rag import RAGAssistant
 from cache import ResponseCache
 from db_logger import DatabaseLogger
-from validator import Validator, SAFE_FALLBACK_ANSWER
+from validator import Validator
+
+logger = logging.getLogger(__name__)
 
 
 class QueryService:
@@ -20,37 +23,32 @@ class QueryService:
         """Основной метод для обработки запроса пользователя."""
         start_time = time.time()
 
-        # 1. Управление кешем и памятью
         has_history = bool(self.rag.get_memory(user_id))
         cached_answer = self.cache.get(query) if not has_history else None
         from_cache = cached_answer is not None
 
         if from_cache:
             answer = cached_answer
-            is_valid = True  # Считаем, что кешированные ответы уже валидны
+            is_valid = True
         else:
-            # 2. Генерация ответа
             raw_answer, search_results = self.rag.generate_response(query, user_id=user_id)
 
-            # 3. Сохраняем контексты поиска в валидатор для истории диалога
             context_for_validation = "\n\n---\n\n".join([doc["text"] for doc in search_results])
             self.validator.add_search_context(user_id, context_for_validation)
 
-            # 4. Валидация ответа против всей истории диалога
-            is_valid, _ = self.validator.validate(raw_answer, context_for_validation, user_id=user_id)
+            is_valid, reason = self.validator.validate(raw_answer, context_for_validation, user_id=user_id)
+            if not is_valid:
+                # Только логируем — НЕ подменяем ответ. Раньше здесь стояла
+                # подстановка SAFE_FALLBACK_ANSWER, из-за которой бот отвечал
+                # одной и той же фразой почти на все вопросы.
+                logger.warning(f"[{user_id}] Валидатор пометил ответ как подозрительный: {reason}")
 
-            if is_valid:
-                answer = raw_answer
-                if not has_history:
-                    self.cache.set(query, answer)
-            else:
-                # Если ответ не прошел валидацию, возвращаем безопасный ответ
-                answer = SAFE_FALLBACK_ANSWER
-                # Не кешируем невалидные или запасные ответы
+            answer = raw_answer
+            if not has_history:
+                self.cache.set(query, answer)
 
         response_time_ms = int((time.time() - start_time) * 1000)
 
-        # 5. Логирование
         self.logger.log_interaction(
             query=query,
             response=answer,
