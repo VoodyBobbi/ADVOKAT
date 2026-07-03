@@ -14,15 +14,17 @@
 import logging
 import re
 import time
+import inspect
 import chromadb
 from chromadb.config import Settings
 from chromadb.utils import embedding_functions
 from rank_bm25 import BM25Okapi
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Tuple
 from pathlib import Path
 from docx import Document
 import numpy as np
 import pickle
+from collections import namedtuple
 
 from config import (
     CHROMA_PATH, DOCS_PATH, OLLAMA_EMBED_URL, EMBEDDING_MODEL,
@@ -40,6 +42,72 @@ MIN_COMBINED_SCORE = 0.25
 MAX_CHUNK_SIZE = 1500
 
 logger = logging.getLogger(__name__)
+
+BM25_CACHE_VERSION = 2
+TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+")
+RUSSIAN_RE = re.compile(r"[А-Яа-яЁё]")
+LEGAL_TERM_ALIASES = {
+    "убить": "убийство",
+    "убивать": "убийство",
+    "убийца": "убийство",
+    "убитый": "убийство",
+    "изнасиловать": "изнасилование",
+    "насиловать": "изнасилование",
+    "украсть": "кража",
+    "красть": "кража",
+    "вор": "кража",
+    "грабить": "грабеж",
+    "грабеж": "грабеж",
+    "разбойник": "разбой",
+    "разбойный": "разбой",
+    "мошенник": "мошенничество",
+    "обмануть": "мошенничество",
+}
+_MORPH_ANALYZER = None
+_MORPH_LOAD_FAILED = False
+
+
+def _ensure_pymorphy2_py311_compat() -> None:
+    if hasattr(inspect, "getargspec"):
+        return
+    arg_spec = namedtuple("ArgSpec", "args varargs keywords defaults")
+
+    def getargspec(func):
+        spec = inspect.getfullargspec(func)
+        return arg_spec(spec.args, spec.varargs, spec.varkw, spec.defaults)
+
+    inspect.getargspec = getargspec
+
+
+def _get_morph_analyzer():
+    global _MORPH_ANALYZER, _MORPH_LOAD_FAILED
+    if _MORPH_ANALYZER or _MORPH_LOAD_FAILED:
+        return _MORPH_ANALYZER
+    try:
+        _ensure_pymorphy2_py311_compat()
+        import pymorphy2
+        _MORPH_ANALYZER = pymorphy2.MorphAnalyzer()
+    except Exception as e:
+        _MORPH_LOAD_FAILED = True
+        logger.warning(f"pymorphy2 недоступен, BM25 работает без лемматизации: {e}")
+    return _MORPH_ANALYZER
+
+
+def _normalize_search_tokens(text: str) -> List[str]:
+    morph = _get_morph_analyzer()
+    tokens = TOKEN_RE.findall(text.lower())
+    normalized: List[str] = []
+
+    for token in tokens:
+        token = token.replace("ё", "е")
+        if morph and RUSSIAN_RE.search(token):
+            token = morph.parse(token)[0].normal_form.replace("ё", "е")
+        normalized.append(token)
+        alias = LEGAL_TERM_ALIASES.get(token)
+        if alias:
+            normalized.append(alias)
+
+    return normalized
 
 
 class DocumentIndexManager:
@@ -75,14 +143,18 @@ class DocumentIndexManager:
         data = self.collection.get(include=["documents", "metadatas"])
         for id_, doc, meta in zip(data["ids"], data["documents"], data["metadatas"]):
             self.all_docs[id_] = {"text": doc, "meta": meta}
-        corpus = [doc["text"].split() for doc in self.all_docs.values()]
+        corpus = [_normalize_search_tokens(doc["text"]) for doc in self.all_docs.values()]
         self.bm25_index = BM25Okapi(corpus)
         logger.info(f"BM25 построен за {time.perf_counter() - t0:.2f}с ({len(self.all_docs)} документов)")
         self._save_bm25_cache()
 
     def _save_bm25_cache(self):
         try:
-            cache_data = {"bm25_index": self.bm25_index, "all_docs": self.all_docs}
+            cache_data = {
+                "version": BM25_CACHE_VERSION,
+                "bm25_index": self.bm25_index,
+                "all_docs": self.all_docs,
+            }
             with open(self.BM25_CACHE_FILE, "wb") as f:
                 pickle.dump(cache_data, f)
             logger.info(f"BM25-кеш сохранён в {self.BM25_CACHE_FILE}")
@@ -95,6 +167,9 @@ class DocumentIndexManager:
                 return False
             with open(self.BM25_CACHE_FILE, "rb") as f:
                 cache_data = pickle.load(f)
+            if cache_data.get("version") != BM25_CACHE_VERSION:
+                logger.info("BM25-кеш устарел, перестраиваю")
+                return False
             self.bm25_index = cache_data.get("bm25_index")
             self.all_docs = cache_data.get("all_docs", {})
             if self.bm25_index and self.all_docs:
@@ -109,13 +184,11 @@ class DocumentIndexManager:
     # Поиск с профилированием
     # ──────────────────────────────────────────────
 
-    def search(self, query: str, cumulative_context: str = None) -> List[Dict]:
+    def search(self, query: str) -> List[Dict]:
         if self.collection.count() == 0:
             return []
 
         search_query = query
-        if cumulative_context:
-            search_query = f"{cumulative_context}\n\n{query}"
 
         t0 = time.perf_counter()
         vector_scores = self._vector_search(search_query)
@@ -161,7 +234,10 @@ class DocumentIndexManager:
     def _bm25_search(self, query: str) -> Dict[str, float]:
         if not self.bm25_index:
             return {}
-        scores = self.bm25_index.get_scores(query.split())
+        query_tokens = _normalize_search_tokens(query)
+        if not query_tokens:
+            return {}
+        scores = self.bm25_index.get_scores(query_tokens)
         doc_ids = list(self.all_docs.keys())
         top_n = np.argsort(scores)[::-1][:HYBRID_SEARCH_BM25_TOP_K]
         max_score = max(scores[top_n]) if len(top_n) > 0 else 1.0

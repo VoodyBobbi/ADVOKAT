@@ -1,7 +1,7 @@
 """
 Валидатор: диагностика возможных галлюцинаций статей.
 НЕ БЛОКИРУЕТ ответы — только помечает подозрительные для последующего анализа.
-Раньше блокировал и подставлял SAFE_FALLBACK_ANSWER, из-за чего почти все
+Раньше блокировал и подставлял общую заглушку, из-за чего почти все
 ответы заменялись одной и той же фразой-заглушкой (11 из 19 в реальных
 логах). Причина ложных срабатываний — посимвольное чанкование иногда
 отрывало номер статьи от её текста. Чанкование исправлено (по статьям),
@@ -11,12 +11,13 @@
 import logging
 import re
 from typing import List, Tuple, Dict
+from config import VALIDATOR_CONTEXT_LIMIT
 
 logger = logging.getLogger(__name__)
 
 
 class Validator:
-    def __init__(self, model_name: str = None):
+    def __init__(self):
         self.dialogue_contexts: Dict[str, List[str]] = {}
         logger.info("Валидатор готов (режим: только диагностика, не блокирует)")
 
@@ -28,6 +29,7 @@ class Validator:
             self.dialogue_contexts[user_id] = []
         if context.strip():
             self.dialogue_contexts[user_id].append(context)
+            self.dialogue_contexts[user_id] = self.dialogue_contexts[user_id][-VALIDATOR_CONTEXT_LIMIT:]
 
     def clear_user_context(self, user_id: str) -> None:
         if user_id in self.dialogue_contexts:

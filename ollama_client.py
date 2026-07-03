@@ -9,7 +9,7 @@ import time
 import urllib.request
 from typing import List, Dict
 
-from config import OLLAMA_CHAT_URL
+from config import OLLAMA_CHAT_URL, OLLAMA_URL
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +24,8 @@ def call_chat(
     t0 = time.perf_counter()
     try:
         import ollama
-        response = ollama.chat(
+        client = ollama.Client(host=OLLAMA_URL, timeout=timeout)
+        response = client.chat(
             model=model,
             messages=messages,
             options={"temperature": temperature, "num_predict": max_tokens}

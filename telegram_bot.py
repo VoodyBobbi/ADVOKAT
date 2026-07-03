@@ -1,5 +1,5 @@
 """
-Telegram-интерфейс. Никаких команд — только разговор.
+Telegram-интерфейс: обычный разговор + команда /clear.
 Технические команды: python show_logs.py [stats|export|N]
 """
 import asyncio

@@ -1,10 +1,15 @@
 # Секреты
 .env
+.env.*
+!.env.example
 
 # Базы данных и кеш (генерируются автоматически)
 logs.db
 cache.json
 cache.db
+*.db
+*.sqlite
+logs_*.csv
 chroma_db/
 
 # Папка с документами (большие файлы, не нужны в git)
