@@ -6,7 +6,9 @@ TEXT → ФАКТЫ → УК РФ → ВЫВОД
 
 ## 🚀 Запуск
 в env вставляем токен телеграм бота.  из названия ".env.example" делаем название  ".env"
+
 pip install -r requirements.txt
+
 python telegram_bot.py
 
 ---
