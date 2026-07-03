@@ -3,30 +3,38 @@
 .env.*
 !.env.example
 
-# Базы данных и кеш (генерируются автоматически)
+# Базы данных и кеш (создаются автоматически)
 logs.db
-cache.json
 cache.db
 *.db
 *.sqlite
-logs_*.csv
+*.csv
 chroma_db/
 
-# Папка с документами (большие файлы, не нужны в git)
+# Документы (не нужны в git)
 docs/
+
+# Обучающие данные (создаются и заполняются автоматически)
+training_data/training.db
+models/
+
+# Логи
+logs/
 
 # Python
 __pycache__/
 *.pyc
-*.pyd
 *.pyo
+*.pyd
 
 # Виртуальное окружение
 .venv/
 venv/
 
-# Системные файлы
+# IDE
 .idea/
+.vscode/
+
+# Системные
 .DS_Store
 *.log
-logs/

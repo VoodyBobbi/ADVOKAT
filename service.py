@@ -1,5 +1,5 @@
 """
-Сервисный слой — «мозг» приложения.
+Сервисный слой — «мозг» приложения с интеграцией MT5 Fact Extractor.
 """
 import logging
 import re
@@ -8,6 +8,9 @@ from rag import RAGAssistant
 from cache import ResponseCache
 from db_logger import DatabaseLogger
 from validator import Validator
+from fact_extractor.mt5_model import MT5FactExtractor
+from fact_extractor.query_builder import QueryBuilder
+from fact_extractor.training_logger import TrainingLogger
 
 logger = logging.getLogger(__name__)
 
@@ -39,12 +42,24 @@ def _extract_topic_reset_query(query: str) -> tuple[bool, str]:
 
 
 class QueryService:
-    def __init__(self, rag: RAGAssistant, cache: ResponseCache, logger: DatabaseLogger, validator: Validator):
+    def __init__(self, rag: RAGAssistant, cache: ResponseCache, db_logger: DatabaseLogger, validator: Validator):
         self.rag = rag
         self.cache = cache
-        self.logger = logger
+        self.logger = db_logger
         self.validator = validator
-        print("✓ Сервисный слой готов")
+
+        # ✨ MT5 для извлечения фактов из текста
+        try:
+            # Сначала пробуем загрузить дообученную модель
+            self.fact_extractor = MT5FactExtractor(model_path="models/mt5-finetuned", use_gpu=True)
+        except Exception as e:
+            logger.warning(f"⚠ Дообученная модель не найдена, используется базовая MT5: {e}")
+            self.fact_extractor = MT5FactExtractor(use_gpu=True)
+
+        self.query_builder = QueryBuilder()
+        self.training_logger = TrainingLogger()
+
+        print("✓ Сервисный слой готов (с MT5 Fact Extractor)")
 
     def answer_query(self, query: str, user_id: str, username: str, source: str) -> str:
         """Основной метод для обработки запроса пользователя."""
@@ -68,6 +83,20 @@ class QueryService:
                 )
                 return answer
 
+        # ✨ НОВОЕ: Извлекаем факты через MT5
+        extracted_facts = self.fact_extractor.extract(original_query)
+
+        if extracted_facts:
+            # Логируем для обучения модели
+            self.training_logger.log_extraction(user_id, original_query, extracted_facts)
+            # Строим оптимальный поисковый запрос из фактов
+            search_query = self.query_builder.build_search_query(extracted_facts)
+            logger.info(f"🔍 MT5 факты извлечены, поисковый запрос: {search_query}")
+        else:
+            # Fallback к оригинальному запросу если MT5 не сработала
+            search_query = original_query
+            logger.warning(f"⚠ MT5 не смогла извлечь факты, используется оригинальный запрос")
+
         has_history = bool(self.rag.get_memory(user_id))
         cached_answer = self.cache.get(query) if not has_history else None
         from_cache = cached_answer is not None
@@ -76,16 +105,13 @@ class QueryService:
             answer = cached_answer
             is_valid = True
         else:
-            raw_answer, search_results = self.rag.generate_response(query, user_id=user_id)
+            raw_answer, search_results = self.rag.generate_response(search_query, user_id=user_id)
 
             context_for_validation = "\n\n---\n\n".join([doc["text"] for doc in search_results])
             self.validator.add_search_context(user_id, context_for_validation)
 
             is_valid, reason = self.validator.validate(raw_answer, context_for_validation, user_id=user_id)
             if not is_valid:
-                # Только логируем — НЕ подменяем ответ. Раньше здесь стояла
-                # общая заглушка, из-за которой бот отвечал одной фразой
-                # почти на все вопросы.
                 logger.warning(f"[{user_id}] Валидатор пометил ответ как подозрительный: {reason}")
 
             answer = raw_answer

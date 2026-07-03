@@ -1,6 +1,5 @@
 """
-Telegram-интерфейс: обычный разговор + команда /clear.
-Технические команды: python show_logs.py [stats|export|N]
+Telegram-интерфейс: чистый диалог. Только сообщения - новый диалог или продолжение.
 """
 import asyncio
 import logging
@@ -118,12 +117,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     service = context.bot_data["service"]
     state = _user_state.get(user_id)
 
-    # ── Специальные команды ──
-    if query.lower() == "/clear":
-        service.clear_user_memory(user_id)
-        _user_state[user_id] = None
-        await update.message.reply_text("Память очищена. Начнём заново. Опишите вашу ситуацию.")
-        return
 
     # ── Возвращающийся пользователь ждёт выбора ──
     if state == "awaiting":

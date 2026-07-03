@@ -29,7 +29,7 @@ def initialize_system() -> QueryService:
     query_service = QueryService(
         rag=rag,
         cache=cache,
-        logger=logger,
+        db_logger=logger,
         validator=validator
     )
 
