@@ -1,0 +1,19 @@
+{"input":"я ночью залез в квартиру и украл телевизор","output":{"events":[{"action":"вход","target":"квартира"},{"action":"взял","target":"телевизор"}],"time":"ночь","objects":["телевизор"],"violence":false,"weapon":false}}
+
+{"input":"я ударил человека бутылкой","output":{"events":[{"action":"удар"}],"objects":["бутылка"],"victims":["человек"],"violence":true,"weapon":true}}
+
+{"input":"я перевел деньги мошеннику","output":{"events":[{"action":"перевод денег"}],"objects":["деньги"],"amount":50000,"violence":false}}
+
+{"input":"я угрожал человеку ножом","output":{"events":[{"action":"угроза"}],"objects":["нож"],"victims":["человек"],"threats":true}}
+
+{"input":"я взял телефон из кармана","output":{"events":[{"action":"взятие"}],"objects":["телефон"],"location":"карман","violence":false}}
+
+{"input":"я поджег машину","output":{"events":[{"action":"поджог"}],"objects":["машина"],"violence":true,"weapon":false}}
+
+{"input":"я обокрал магазин ночью","output":{"events":[{"action":"кража"}],"objects":["магазин"],"time":"ночь","violence":false}}
+
+{"input":"я напал на человека с ножом","output":{"events":[{"action":"нападение"}],"objects":["нож"],"victims":["человек"],"violence":true,"weapon":true}}
+
+{"input":"я украл кошелек из сумки","output":{"events":[{"action":"кража"}],"objects":["кошелек"],"location":"сумка","violence":false}}
+
+{"input":"я угнал машину","output":{"events":[{"action":"угон"}],"objects":["машина"],"violence":false}}
