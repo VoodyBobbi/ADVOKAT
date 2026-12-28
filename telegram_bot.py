@@ -19,6 +19,7 @@ logging.basicConfig(
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Антифлуд
 MIN_INTERVAL = 3
@@ -37,9 +38,9 @@ _user_state: dict[str, str] = {}
 
 def _is_ollama_running() -> bool:
     try:
-        urllib.request.urlopen(OLLAMA_URL, timeout=2)
-        return True
-    except Exception:
+        with urllib.request.urlopen(OLLAMA_URL, timeout=2):
+            return True
+    except OSError:
         return False
 
 
@@ -105,13 +106,16 @@ def _is_flooding(user_id: str) -> bool:
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    message = update.message
+    if user is None or message is None or not message.text:
+        return
     user_id = str(user.id)
-    query = update.message.text.strip()
+    query = message.text.strip()
 
     if not query:
         return
     if _is_flooding(user_id):
-        await update.message.reply_text("Подождите секунду.")
+        await message.reply_text("Подождите секунду.")
         return
 
     service = context.bot_data["service"]
@@ -119,18 +123,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
     # ── Возвращающийся пользователь ждёт выбора ──
+    if query.casefold().startswith("новая ситуация"):
+        _user_state[user_id] = state = "active"
     if state == "awaiting":
         low = query.lower()
         if any(w in low for w in ["продолж", "да", "прошл", "тот", "его", "её", "конечно"]):
             _user_state[user_id] = "active"
-            await update.message.reply_text(
+            await message.reply_text(
                 "Хорошо, продолжаем. Что изменилось или что хотите уточнить?"
             )
         else:
             # Любой другой ответ = новая ситуация
             service.clear_user_memory(user_id)
             _user_state[user_id] = "active"
-            await update.message.reply_text("Понял. Опишите новую ситуацию.")
+            await message.reply_text("Понял. Опишите новую ситуацию.")
         return
 
     # ── Первое сообщение в этой сессии ──
@@ -138,21 +144,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         has_history = bool(service.logger.get_history(user_id, limit=1))
         if has_history:
             _user_state[user_id] = "awaiting"
-            await update.message.reply_text(
+            await message.reply_text(
                 "С возвращением. Продолжим обсуждение прошлой ситуации "
                 "или расскажете о новом случае?"
             )
             return
-        else:
-            _user_state[user_id] = "active"
-            await update.message.reply_text("Опишите вашу ситуацию.")
+        _user_state[user_id] = "active"
+        if query.casefold().strip("!. ") in {"привет", "здравствуйте", "добрый день", "/start"}:
+            await message.reply_text("Опишите вашу ситуацию.")
             return
 
     # ── Обычный диалог ──
     async def keep_typing():
         while True:
             await context.bot.send_chat_action(
-                chat_id=update.effective_chat.id, action="typing"
+                chat_id=message.chat_id, action="typing"
             )
             await asyncio.sleep(4)
 
@@ -176,11 +182,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except asyncio.CancelledError:
             pass
 
-    if len(answer) > 4096:
-        for i in range(0, len(answer), 4096):
-            await update.message.reply_text(answer[i:i + 4096])
-    else:
-        await update.message.reply_text(answer)
+    for i in range(0, len(answer), 4096):
+        await message.reply_text(answer[i:i + 4096])
 
 
 # ──────────────────────────────────────────────
@@ -191,8 +194,12 @@ def run_bot():
     if not TELEGRAM_BOT_TOKEN:
         raise ValueError("TELEGRAM_BOT_TOKEN не задан в .env")
 
-    _ensure_ollama()
-    query_service = initialize_system()
+    try:
+        _ensure_ollama()
+        query_service = initialize_system()
+    except Exception as exc:
+        logger.error("Запуск остановлен. %s", exc)
+        raise SystemExit(1) from exc
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.bot_data["service"] = query_service
@@ -206,7 +213,10 @@ def run_bot():
     app.post_init = post_init
 
     logger.info("Бот запущен")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    try:
+        app.run_polling(allowed_updates=Update.ALL_TYPES)
+    finally:
+        query_service.rag.index_manager.close()
 
 
 if __name__ == "__main__":

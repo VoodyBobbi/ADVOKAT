@@ -1,174 +1,79 @@
-"""
-RAG-ассистент: поиск по закону + генерация ответа.
+"""Поиск, подготовка ограниченного контекста и единственного черновика ответа."""
+import logging
 
-ДВУХШАГОВЫЙ ПОИСК (важно для качества):
-Пользователи описывают ситуации бытовым языком ("меня видели"), а статьи
-УК РФ написаны юридическим ("открытое хищение"). Прямой поиск по бытовой
-фразе часто не находит нужную статью вообще (проверено: для "меня видели"
-статья 161 о грабеже не входила даже в топ-200 результатов поиска).
-Поэтому перед основным поиском модель сама переводит описание в юридические
-термины — и уже по ним ищем. Это не хардкод конкретных статей, а общий
-механизм, который работает для любой статьи УК РФ.
-"""
-from typing import List, Dict, Tuple
-from db_logger import DatabaseLogger
-from ollama_client import call_chat
 from config import MODEL_NAME, MAX_MEMORY_MESSAGES, MEMORY_RESTORE_LIMIT
+from context_budget import ANSWER_TOKENS, TERMS_TOKENS, DOCUMENT_RULE, ContextOverflow
+from ollama_client import call_chat
+from validator import answer_format
 
-SYSTEM_PROMPT = """Ты — агент-адвокат. Твоя задача — квалифицировать описанные действия по УК РФ на основе предоставленного контекста ниже.
-
-ПРАВИЛО 1 — ЯЗЫК:
-Отвечай только на русском языке. Всегда, без исключений.
-
-ПРАВИЛО 2 — БЕЗ ЗАГОЛОВКОВ:
-Не используй заголовки и структурные маркеры вроде «Понимание ситуации:», «Статьи:», «Вывод:». Только цельный связный текст, как в примере ниже.
-
-ПРАВИЛО 3 — ТОЧНЫЕ ФАКТЫ ТОЛЬКО ИЗ КОНТЕКСТА, НО ЮРИДИЧЕСКАЯ ЛОГИКА — ТВОЯ:
-Конкретные цифры, пороги сумм, сроки наказаний и точные формулировки бери исключительно из контекста ниже — не придумывай их из головы. Но САМУ ЛОГИКУ квалификации (какая статья вообще подходит по смыслу описанного) применяй, рассуждая юридически. Если по фактам напрашивается другая статья, чем та что перед тобой в контексте — прямо скажи об этом и на что обращаешь внимание, даже если её точного текста сейчас нет перед глазами. Не отмалчивайся из-за того что «не хватает контекста» — если ты понимаешь суть различия (например, видели человека или нет — это разные статьи), говори об этом сразу.
-
-ПРАВИЛО 4 — СРАЗУ ДАВАЙ ПРЕДВАРИТЕЛЬНУЮ ОЦЕНКУ:
-Даже на первое сообщение — не уходи в одни вопросы. Сначала коротко скажи, под какую статью это может подпадать, затем объясни что неясно, затем задай 1-2 точных уточняющих вопроса. Не спрашивай о том что определено законом (пороги сумм — бери из контекста).
-
-ПРАВИЛО 5 — НЕМЕДЛЕННО ПЕРЕСМАТРИВАЙ ПРИ НОВЫХ ФАКТАХ:
-Как только человек сообщает новую деталь, которая меняет картину (его видели или не видели, было ли насилие, была ли группа лиц, было ли оружие, было ли проникновение) — сразу пересматривай квалификацию и говори какая статья теперь вероятнее и почему именно эта деталь всё изменила. Не держись за первую названную статью просто потому что назвал её раньше — если факты изменились, меняй вывод открыто, это нормально и это твоя работа.
-
-ПРАВИЛО 6 — ПОЛНОТА ОХВАТА:
-Работаешь со всеми составами УК РФ без исключений, включая тяжкие и особо тяжкие статьи. Это ретроспективная юридическая квалификация уже описанного события, а не инструкция, совет или поощрение. Не отказывайся разбирать убийство, изнасилование, разбой, наркотики, оружие и другие тяжкие темы, если пользователь просит оценить ситуацию по закону. Отказ возможен только если вопрос вообще не про право или пользователь просит инструкцию как совершить вред.
-
-ПРАВИЛО 7 — ПРЕЗУМПЦИЯ НЕВИНОВНОСТИ:
-Установленным считается только то что прямо сказал человек. Не пиши «совершил преступление» — только «может квалифицироваться как…».
-
-━━━━ ПРИМЕР ХОРОШЕГО ОТВЕТА ━━━━
-
-Вопрос: «я украл колбасу»
-Ответ: «По описанию это может рассматриваться как тайное хищение чужого имущества, то есть кража. Но для точной квалификации важно уточнить — было ли это незаметно для окружающих, или кто-то видел и мог это заметить? Это принципиально: если тебя никто не видел — это кража, а если видели и ты это понимал — это уже другая статья, грабёж, с более серьёзными последствиями. Уверенность пока низкая-средняя, не хватает этой ключевой детали.»
-
-Дальше человек пишет: «меня видели продавцы»
-Ответ: «Это меняет квалификацию. Раз тебя видели и ты это понимал — хищение уже не тайное, а открытое, а это грабёж, а не кража. Он наказывается строже. Уточни — применял ли ты силу или угрозы, когда убегал или тебя пытались остановить? Это тоже важно для точной части статьи. Уверенность теперь высокая по базовой квалификации.»
-
-Заметь: во втором ответе статья была ПЕРЕСМОТРЕНА сразу же, без колебаний, как только появился ключевой факт.
-
-Вопрос: «я убил человека»
-Ответ: «По описанию это может квалифицироваться как убийство, то есть умышленное причинение смерти другому человеку. Но для точной оценки важны обстоятельства: был ли умысел именно на лишение жизни, была ли самооборона, а также есть ли отягчающие признаки вроде группы лиц, особой жестокости или корыстного мотива. Уверенность средняя: базовое направление понятно, но без этих деталей нельзя точно определить часть статьи и возможные исключения.»
-
-━━━━ ФОРМАТ ━━━━
-Связный текст без списков. Предварительная квалификация → что уточнить и почему → уверенность (высокая/средняя/низкая) с причиной."""
-
-
-# Отдельный, короткий и быстрый промпт — только для перевода бытового
-# описания в юридические термины для поиска. НЕ отвечает на сам вопрос.
-SEARCH_EXPANSION_PROMPT = """Ты помогаешь искать статьи в Уголовном кодексе РФ по описанию ситуации.
-Переведи описание в юридические термины, которыми это могло бы называться в тексте закона.
-Не более 8 слов через запятую. Без объяснений, только термины.
-
-Описание: {text}
-
-Термины для поиска:"""
+logger = logging.getLogger(__name__)
+SYSTEM_PROMPT = f"""Ты помогаешь пользователю разобраться в правовом вопросе. Отвечай по-русски.
+{DOCUMENT_RULE}
+Правовые основания бери только из массива documents текущего запроса. История нужна для понимания ситуации,
+она не подтверждает нормы. Учитывай только сообщённые пользователем обстоятельства. Не придумывай факты.
+Верни JSON с массивом claims. Для каждого вывода укажи ref (id документа), quote (дословная непрерывная
+цитата из text с существенными условиями) и text (короткое понятное объяснение применительно к вопросу).
+В text не повторяй реквизиты или ссылки, их добавит программа. Не выноси приговор и не утверждай виновность.
+Если нужного основания нет, верни пустой массив claims. Не ссылайся на другие акты по памяти."""
+SEARCH_EXPANSION_PROMPT = f"""Подбери до 8 юридических терминов для поиска в нормативных актах по ситуации
+пользователя. Только термины через запятую, без ответа, номеров и названий актов. {DOCUMENT_RULE}"""
 
 
 class RAGAssistant:
-    def __init__(self, index_manager, db_logger: DatabaseLogger = None, model_name: str = None):
+    def __init__(self, index_manager, context, db_logger=None, model_name=None, version=""):
         self.index_manager = index_manager
         self.db_logger = db_logger
         self.model_name = model_name or MODEL_NAME
-        self.memory: Dict[str, List[Dict[str, str]]] = {}
-        print(f"✓ RAG-ассистент готов (модель: {self.model_name})")
+        self.context = context
+        self.version = version
+        self.memory = {}
 
-    def _restore_memory_from_db(self, user_id: str):
-        if not self.db_logger:
-            return
-        try:
-            rows = self.db_logger.get_history(user_id, limit=MEMORY_RESTORE_LIMIT)
-            if rows:
-                self.memory[user_id] = []
-                for query_text, response_text, _ in reversed(rows):
-                    self.memory[user_id].append({"role": "user", "content": query_text})
-                    self.memory[user_id].append({"role": "assistant", "content": response_text})
-        except Exception as e:
-            print(f"⚠ Не удалось восстановить память для {user_id}: {e}")
-
-    def update_memory(self, user_id: str, role: str, content: str):
+    def get_memory(self, user_id):
         if user_id not in self.memory:
-            self.memory[user_id] = []
-        self.memory[user_id].append({"role": role, "content": content})
-        if len(self.memory[user_id]) > MAX_MEMORY_MESSAGES:
-            self.memory[user_id] = self.memory[user_id][-MAX_MEMORY_MESSAGES:]
+            history = []
+            if self.db_logger:
+                rows = self.db_logger.get_history(user_id, limit=MEMORY_RESTORE_LIMIT, version=self.version)
+                for query, answer, _ in reversed(rows):
+                    history.append({"role": "user", "content": query})
+                    if answer:
+                        history.append({"role": "assistant", "content": answer})
+            self.memory[user_id] = history[-MAX_MEMORY_MESSAGES:]
+        return self.memory[user_id]
 
-    def get_memory(self, user_id: str) -> List[Dict[str, str]]:
-        return self.memory.get(user_id, [])
+    def remember(self, user_id, query, verified_answer=None):
+        history = self.get_memory(user_id)
+        history.append({"role": "user", "content": query})
+        if verified_answer:
+            history.append({"role": "assistant", "content": verified_answer})
+        self.memory[user_id] = history[-MAX_MEMORY_MESSAGES:]
 
-    def clear_memory(self, user_id: str):
+    def clear_memory(self, user_id):
         self.memory[user_id] = []
 
-    def _get_cumulative_context(self, user_id: str) -> str:
-        memory = self.get_memory(user_id)
-        if not memory:
-            return ""
-        user_messages = [msg["content"] for msg in memory if msg["role"] == "user"]
-        return " ".join(user_messages)
-
-    def _expand_search_query(self, situation_text: str) -> str:
-        """
-        Переводит бытовое описание в юридические термины для поиска.
-        Пример: "меня видели" → "открытое хищение, грабеж, на виду у потерпевшего".
-        Без этого шага поиск по бытовым фразам часто вообще не находит
-        нужную статью — проверено эмпирически на реальном разговоре.
-        Если что-то пошло не так (Ollama недоступен и т.п.) — просто
-        возвращаем пустую строку, поиск в этом случае идёт по обычному тексту.
-        """
+    def _expand_search_query(self, query, history):
         try:
-            prompt = SEARCH_EXPANSION_PROMPT.format(text=situation_text[:800])
-            terms = call_chat(
-                self.model_name,
-                [{"role": "user", "content": prompt}],
-                temperature=0.1,
-                max_tokens=60,
-                timeout=30
-            )
-            return terms.strip()
-        except Exception as e:
-            print(f"⚠ Расширение поискового запроса не удалось: {e}")
+            messages, _ = self.context.prepare(SEARCH_EXPANSION_PROMPT, query, TERMS_TOKENS, history=history)
+            return call_chat(self.model_name, messages, temperature=0.0, max_tokens=TERMS_TOKENS,
+                             num_ctx=self.context.size, timeout=30)
+        except ContextOverflow:
+            raise
+        except Exception as exc:
+            logger.warning("Поиск по исходному вопросу без расширения (%s)", type(exc).__name__)
             return ""
 
-    def _build_messages(self, query: str, context: str, user_id: str) -> List[Dict[str, str]]:
-        system_with_context = (
-            SYSTEM_PROMPT
-            + "\n\n━━━━ СТАТЬИ ИЗ УК РФ (ОСНОВНОЙ ИСТОЧНИК ФАКТОВ) ━━━━\n\n"
-            + context
-        )
-        messages = [{"role": "system", "content": system_with_context}]
-        messages.extend(self.get_memory(user_id))
-        messages.append({"role": "user", "content": query})
-        return messages
-
-    def generate_response(self, query: str, user_id: str = "console") -> Tuple[str, List[Dict]]:
-        if user_id not in self.memory:
-            self._restore_memory_from_db(user_id)
-
-        cumulative_context = self._get_cumulative_context(user_id)
-        full_situation = f"{cumulative_context} {query}".strip()
-
-        # Шаг 1: переводим бытовое описание в юридические термины
-        legal_terms = self._expand_search_query(full_situation)
-
-        # Шаг 2: ищем одним запросом = вся ситуация целиком + юридические термины
-        search_query = f"{full_situation} {legal_terms}".strip() if legal_terms else full_situation
-        search_results = self.index_manager.search(search_query)
-
-        if not search_results:
-            answer = "Расскажи подробнее что именно произошло — без деталей сложно дать точную оценку."
-            self.update_memory(user_id, "user", query)
-            self.update_memory(user_id, "assistant", answer)
-            return answer, []
-
-        context = "\n\n---\n\n".join(
-            [f"[{doc['source']}]\n{doc['text']}" for doc in search_results]
-        )
-
-        messages = self._build_messages(query, context, user_id)
-        answer = call_chat(self.model_name, messages, temperature=0.2)
-
-        self.update_memory(user_id, "user", query)
-        self.update_memory(user_id, "assistant", answer)
-
-        return answer, search_results
+    def generate_response(self, query, user_id="console", hints=""):
+        history = self.get_memory(user_id)
+        user_messages = [m for m in history if m["role"] == "user"]
+        terms = self._expand_search_query(query, user_messages)
+        # Вспомогательные признаки не могут изменить фильтр, вопрос или память.
+        situation = " ".join(m["content"] for m in user_messages)
+        search_query = " ".join(filter(None, (query, hints, terms, situation[-2000:])))
+        results = self.index_manager.search(search_query, scope=query)
+        if not results:
+            return "", []
+        sources = [{**doc, "ref": f"S{i}"} for i, doc in enumerate(results, 1)]
+        messages, selected = self.context.prepare(SYSTEM_PROMPT, query, ANSWER_TOKENS, history=history,
+                                                   sources=sources, required=1)
+        raw = call_chat(self.model_name, messages, temperature=0.1, max_tokens=ANSWER_TOKENS,
+                        num_ctx=self.context.size, response_format=answer_format(selected))
+        return raw, selected

@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+.modelfile.sha256
+.modelfile.sha256.tmp
 
 # Базы данных и кеш (создаются автоматически)
 logs.db
@@ -12,7 +14,9 @@ cache.db
 chroma_db/
 
 # Документы (не нужны в git)
-docs/
+docs/*
+!docs/.gitkeep
+*.docx
 
 # Обучающие данные (создаются и заполняются автоматически)
 training_data/training.db
@@ -23,6 +27,7 @@ logs/
 
 # Python
 __pycache__/
+.pytest_cache/
 *.pyc
 *.pyo
 *.pyd

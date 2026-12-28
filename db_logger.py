@@ -4,6 +4,7 @@
 она создаётся автоматически, если её ещё нет.
 """
 import sqlite3
+from contextlib import closing
 import csv
 from datetime import datetime, date
 from typing import Optional
@@ -15,18 +16,13 @@ LOGS_DIR = Path("logs")
 
 
 class DatabaseLogger:
-    def __init__(self, db_path: str = None):
+    def __init__(self, db_path: str | Path | None = None):
         self.db_path = Path(db_path or DB_PATH)
         self._init_database()
 
     def _init_database(self) -> None:
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
-        try:
-            cursor.execute("ALTER TABLE logs ADD COLUMN is_valid INTEGER")
-        except sqlite3.OperationalError:
-            pass
-
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -39,9 +35,16 @@ class DatabaseLogger:
                 from_cache INTEGER DEFAULT 0,
                 response_time_ms INTEGER,
                 is_valid INTEGER,
+                version TEXT,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(logs)")}
+        if "is_valid" not in columns:
+            cursor.execute("ALTER TABLE logs ADD COLUMN is_valid INTEGER")
+        if "version" not in columns:
+            cursor.execute("ALTER TABLE logs ADD COLUMN version TEXT")
+        cursor.execute("CREATE TABLE IF NOT EXISTS dialog_resets (user_id TEXT PRIMARY KEY, last_id INTEGER)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_id ON logs(user_id)")
         conn.commit()
         conn.close()
@@ -49,17 +52,17 @@ class DatabaseLogger:
     def log_interaction(self, query: str, response: str, source: str = "console",
                         user_id: Optional[str] = None, username: Optional[str] = None,
                         from_cache: bool = False, response_time_ms: Optional[int] = None,
-                        is_valid: Optional[bool] = None) -> None:
+                        is_valid: Optional[bool] = None, version: Optional[str] = None) -> None:
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         timestamp = datetime.now().isoformat()
         cursor.execute("""
             INSERT INTO logs (timestamp, user_id, username, source, query, response,
-                             from_cache, response_time_ms, is_valid)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             from_cache, response_time_ms, is_valid, version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (timestamp, user_id, username, source, query, response,
               1 if from_cache else 0, response_time_ms,
-              1 if is_valid else 0 if is_valid is not None else None))
+              1 if is_valid else 0 if is_valid is not None else None, version))
         conn.commit()
         conn.close()
 
@@ -76,18 +79,28 @@ class DatabaseLogger:
         conn.close()
         return stats
 
-    def get_history(self, user_id: str, limit: int = 20) -> list:
+    def reset_history(self, user_id: str):
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO dialog_resets (user_id, last_id)
+                SELECT ?, COALESCE(MAX(id), 0) FROM logs WHERE user_id = ?
+            """, (user_id, user_id))
+
+    def get_history(self, user_id: str, limit: int = 20, version: str | None = None) -> list:
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT query, response, timestamp FROM logs WHERE user_id = ? ORDER BY timestamp DESC LIMIT ?",
-            (user_id, limit)
+            """SELECT query, CASE WHEN is_valid = 1 AND version = ? THEN response END, timestamp
+               FROM logs WHERE user_id = ?
+               AND id > COALESCE((SELECT last_id FROM dialog_resets WHERE user_id = ?), 0)
+               ORDER BY id DESC LIMIT ?""",
+            (version, user_id, user_id, limit)
         )
         rows = cursor.fetchall()
         conn.close()
         return rows
 
-    def export_to_csv(self, output_path: str = None) -> str:
+    def export_to_csv(self, output_path: str | None = None) -> str:
         """Полный экспорт всех логов. По умолчанию сохраняет в logs/logs_export.csv."""
         LOGS_DIR.mkdir(exist_ok=True)
         path = output_path or str(LOGS_DIR / "logs_export.csv")
@@ -105,7 +118,7 @@ class DatabaseLogger:
             writer.writerows(rows)
         return path
 
-    def export_daily_csv(self, for_date=None, output_dir: str = None) -> Optional[str]:
+    def export_daily_csv(self, for_date=None, output_dir: str | None = None) -> Optional[str]:
         """
         Экспортирует логи за конкретную дату в CSV.
         Файл: logs/logs_YYYY-MM-DD.csv — папка создаётся автоматически,

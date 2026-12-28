@@ -9,10 +9,12 @@ import torch
 from typing import Optional, Dict
 from pathlib import Path
 
+from config import PROJECT_DIR
+
 logger = logging.getLogger(__name__)
 
 MODEL_NAME = "google/mt5-small"
-CACHE_DIR = Path("models/mt5_cache")
+CACHE_DIR = PROJECT_DIR / "models/mt5_cache"
 
 
 class MT5FactExtractor:
@@ -20,7 +22,7 @@ class MT5FactExtractor:
     Fine-tuned MT5 модель для преобразования описания ситуации в структурированный JSON.
     """
 
-    def __init__(self, model_path: str = None, use_gpu: bool = True):
+    def __init__(self, model_path: str | None = None, use_gpu: bool = True):
         """
         Args:
             model_path: путь к дообученной модели (если есть)
@@ -85,7 +87,6 @@ class MT5FactExtractor:
                     **inputs,
                     max_length=max_length,
                     num_beams=4,
-                    temperature=0.1,
                     do_sample=False,
                     early_stopping=True
                 )
@@ -100,8 +101,8 @@ class MT5FactExtractor:
             logger.info(f"✓ Факты извлечены: {facts.get('action', 'unknown')}")
             return facts
 
-        except json.JSONDecodeError as e:
-            logger.warning(f"⚠ Ошибка парсинга JSON: {generated_text[:100]}")
+        except json.JSONDecodeError:
+            logger.warning("Не удалось разобрать результат mT5")
             return None
         except Exception as e:
             logger.error(f"❌ Ошибка извлечения фактов: {e}")
