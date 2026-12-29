@@ -7,9 +7,9 @@ from config import MODEL_NAME, PROJECT_DIR
 from db_logger import DatabaseLogger
 from document_index_manager import DocumentIndexManager
 from ollama_client import discover_context, ensure_advokat_model
-from rag import RAGAssistant, SYSTEM_PROMPT
+from rag import CASE_PROMPT, QUALIFY_PROMPT, RAGAssistant, SEARCH_EXPANSION_PROMPT, SYSTEM_PROMPT
 from service import QueryService
-from validator import Validator
+from validator import CHECK_CASE, CHECK_SYSTEM, Validator
 
 logger = logging.getLogger(__name__)
 
@@ -18,30 +18,30 @@ def initialize_system() -> QueryService:
     digest = ensure_advokat_model()
     context = discover_context()
     logger.info("Окно модели %s — %d токенов", MODEL_NAME, context.size)
-    index = DocumentIndexManager()
+    index = DocumentIndexManager(require_uk=True)
     try:
         index.add_documents()
     except Exception:
         index.close()
         raise
-    version = hashlib.sha256(
-        f"{index.corpus_version}:{MODEL_NAME}:{digest}:{SYSTEM_PROMPT}".encode()
-    ).hexdigest()
+    def version_for(corpus_version):
+        return hashlib.sha256(":".join((
+            corpus_version, MODEL_NAME, digest, SYSTEM_PROMPT, SEARCH_EXPANSION_PROMPT,
+            CASE_PROMPT, QUALIFY_PROMPT,
+            CHECK_CASE, CHECK_SYSTEM,
+        )).encode()).hexdigest()
+
+    version = version_for(index.corpus_version)
     database = DatabaseLogger()
     rag = RAGAssistant(index, context, db_logger=database, version=version)
-    extractor = training = None
-    try:
-        from fact_extractor import MT5FactExtractor, TrainingLogger
-        model_dir = PROJECT_DIR / "models/mt5-finetuned"
+    from fact_extractor import MT5FactExtractor, TrainingLogger
+    training = TrainingLogger(PROJECT_DIR / "training_data/training.db")
+    extractor = None
+    model_dir = PROJECT_DIR / "models/mt5-finetuned"
+    if model_dir.is_dir():
         try:
             extractor = MT5FactExtractor(model_path=str(model_dir), use_gpu=True)
-        except Exception:
-            if not model_dir.is_dir():
-                raise
-            logger.warning("Локальная версия mT5 недоступна, загружаю базовую")
-            extractor = MT5FactExtractor(use_gpu=True)
-        training = TrainingLogger(PROJECT_DIR / "training_data/training.db")
-    except Exception as exc:
-        logger.warning("mT5 недоступна. Поиск по исходному вопросу (%s)", type(exc).__name__)
+        except Exception as exc:
+            logger.warning("Дополнительные подсказки mT5 недоступны (%s)", type(exc).__name__)
     return QueryService(rag, ResponseCache(version=version), database, Validator(context),
-                        fact_extractor=extractor, training_logger=training)
+                        fact_extractor=extractor, training_logger=training, version_for=version_for)

@@ -9,7 +9,8 @@ import time
 import urllib.request
 from datetime import datetime, date, timedelta
 
-from telegram import Update
+from telegram import Message, Update
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram.ext import Application, MessageHandler, filters, ContextTypes
 from main import initialize_system
 from config import TELEGRAM_BOT_TOKEN, OLLAMA_URL
@@ -21,15 +22,17 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-# Антифлуд
-MIN_INTERVAL = 3
-_last_seen: dict[str, float] = {}
+# Последний запрос, на который Telegram принял весь ответ.
+DUPLICATE_INTERVAL = 3
+SEND_ATTEMPTS = 3
+_last_seen: dict[tuple[int, str], tuple[int, str, float, bool]] = {}
 
-# Состояния пользователей в текущей сессии бота
-# "new"      → первый раз видим, нет истории
-# "awaiting" → вернулся, спросили "продолжим или нова?"
-# "active"   → уже в диалоге
+# "awaiting" — после приветствия предложили выбор, "active" — уже в диалоге.
 _user_state: dict[str, str] = {}
+_GREETINGS = {"привет", "здравствуйте", "добрый день", "/start"}
+_CONTINUE = {"да", "конечно", "продолжим", "да продолжим", "давай продолжим",
+             "продолжить", "прошлую", "прошлую ситуацию"}
+_NEW = {"нет", "новая", "новую", "другую", "новая ситуация", "новую ситуацию", "новый случай"}
 
 
 # ──────────────────────────────────────────────
@@ -96,12 +99,30 @@ async def _daily_export(app: Application):
 # Обработка сообщений
 # ──────────────────────────────────────────────
 
-def _is_flooding(user_id: str) -> bool:
-    now = time.time()
-    if user_id in _last_seen and now - _last_seen[user_id] < MIN_INTERVAL:
-        return True
-    _last_seen[user_id] = now
-    return False
+async def _reply(message: Message, text: str) -> bool:
+    """Повторяем только ту часть ответа, которую Telegram не подтвердил."""
+    for offset in range(0, len(text), 4096):
+        part = text[offset:offset + 4096]
+        for attempt in range(1, SEND_ATTEMPTS + 1):
+            try:
+                await message.reply_text(part)
+                break
+            except (TelegramError, OSError) as exc:
+                # В python-telegram-bot BadRequest тоже наследуется от NetworkError.
+                transient = isinstance(exc, (NetworkError, RetryAfter, OSError)) and not isinstance(
+                    exc, BadRequest
+                )
+                if not transient or attempt == SEND_ATTEMPTS:
+                    logger.error("Telegram не подтвердил отправку ответа на сообщение %s (%s)",
+                                 message.message_id, type(exc).__name__)
+                    return False
+                delay = exc.retry_after if isinstance(exc, RetryAfter) else attempt
+                if isinstance(delay, timedelta):
+                    delay = delay.total_seconds()
+                logger.warning("Повтор отправки ответа на сообщение %s через %s с (%s)",
+                               message.message_id, delay, type(exc).__name__)
+                await asyncio.sleep(delay)
+    return True
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -109,49 +130,51 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
     if user is None or message is None or not message.text:
         return
-    user_id = str(user.id)
+    user_id = str(user.id) if message.chat_id == user.id else f"{message.chat_id}:{user.id}"
     query = message.text.strip()
 
     if not query:
         return
-    if _is_flooding(user_id):
-        await message.reply_text("Подождите секунду.")
-        return
 
     service = context.bot_data["service"]
+    dialog = (message.chat_id, user_id)
     state = _user_state.get(user_id)
+    choice = " ".join(query.casefold().strip("!?. ").replace(",", " ").split())
 
-
-    # ── Возвращающийся пользователь ждёт выбора ──
-    if query.casefold().startswith("новая ситуация"):
-        _user_state[user_id] = state = "active"
-    if state == "awaiting":
-        low = query.lower()
-        if any(w in low for w in ["продолж", "да", "прошл", "тот", "его", "её", "конечно"]):
-            _user_state[user_id] = "active"
-            await message.reply_text(
-                "Хорошо, продолжаем. Что изменилось или что хотите уточнить?"
-            )
-        else:
-            # Любой другой ответ = новая ситуация
-            service.clear_user_memory(user_id)
-            _user_state[user_id] = "active"
-            await message.reply_text("Понял. Опишите новую ситуацию.")
-        return
-
-    # ── Первое сообщение в этой сессии ──
-    if state is None:
-        has_history = bool(service.logger.get_history(user_id, limit=1))
-        if has_history:
+    if choice in _GREETINGS:
+        if service.logger.get_history(user_id, limit=1):
             _user_state[user_id] = "awaiting"
-            await message.reply_text(
+            await _reply(
+                message,
                 "С возвращением. Продолжим обсуждение прошлой ситуации "
                 "или расскажете о новом случае?"
             )
+        else:
+            _user_state[user_id] = "active"
+            await _reply(message, "Опишите, что произошло. Я сопоставлю факты с загруженным УК РФ "
+                                  "и при необходимости задам уточняющий вопрос.")
+        return
+
+    # Выбором считается только целая реплика. Описание передаём сервису без изменений.
+    _user_state[user_id] = "active"
+    if state == "awaiting":
+        if choice in _CONTINUE:
+            await _reply(message, "Хорошо, продолжаем. Что изменилось или что хотите уточнить?")
             return
-        _user_state[user_id] = "active"
-        if query.casefold().strip("!. ") in {"привет", "здравствуйте", "добрый день", "/start"}:
-            await message.reply_text("Опишите вашу ситуацию.")
+        if choice in _NEW:
+            service.clear_user_memory(user_id)
+            _last_seen.pop(dialog, None)
+            await _reply(message, "Понял. Опишите новую ситуацию.")
+            return
+
+    previous = _last_seen.get(dialog)
+    if previous:
+        message_id, text, sent_at, awaiting_reply = previous
+        # Два разных ответа «Да» могут относиться к двум последовательным вопросам.
+        if message_id == message.message_id or (
+            not awaiting_reply and text == query and time.monotonic() - sent_at < DUPLICATE_INTERVAL
+        ):
+            await _reply(message, "Ответ на этот вопрос уже отправлен.")
             return
 
     # ── Обычный диалог ──
@@ -165,25 +188,28 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     typing_task = asyncio.create_task(keep_typing())
     try:
         t0 = time.perf_counter()
-        answer = await asyncio.get_event_loop().run_in_executor(
-            None,
-            lambda: service.answer_query(
-                query=query, user_id=user_id,
-                username=user.username or user.first_name or "?",
-                source="telegram"
-            )
+        answer = await asyncio.to_thread(
+            service.answer_query, query=query, user_id=user_id,
+            username=user.username or user.first_name or "?", source="telegram"
         )
-        elapsed = time.perf_counter() - t0
-        logger.info(f"Ответ для {user_id} за {elapsed:.2f}с")
+    except Exception as exc:
+        logger.error("Ошибка обработки сообщения %s (%s)", message.message_id, type(exc).__name__)
+        answer = None
     finally:
         typing_task.cancel()
         try:
             await typing_task
         except asyncio.CancelledError:
             pass
+        except Exception as exc:
+            logger.warning("Не удалось показать индикатор набора сообщения (%s)", type(exc).__name__)
 
-    for i in range(0, len(answer), 4096):
-        await message.reply_text(answer[i:i + 4096])
+    if not answer or not answer.strip():
+        await _reply(message, "Не удалось обработать сообщение. Попробуйте отправить его ещё раз.")
+    elif await _reply(message, answer):
+        _last_seen[dialog] = (message.message_id, query, time.monotonic(), answer.rstrip().endswith("?"))
+        logger.info("Telegram принял ответ на сообщение %s за %.2f с",
+                    message.message_id, time.perf_counter() - t0)
 
 
 # ──────────────────────────────────────────────
@@ -201,19 +227,20 @@ def run_bot():
         logger.error("Запуск остановлен. %s", exc)
         raise SystemExit(1) from exc
 
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-    app.bot_data["service"] = query_service
-
-    # Только текстовые сообщения — никаких команд
-    app.add_handler(MessageHandler(filters.TEXT, handle_message))
-
     async def post_init(application: Application):
-        application.create_task(_daily_export(application))
+        application.bot_data["daily_export"] = asyncio.create_task(_daily_export(application))
 
-    app.post_init = post_init
+    async def post_shutdown(application: Application):
+        if task := application.bot_data.pop("daily_export", None):
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
-    logger.info("Бот запущен")
     try:
+        app = (Application.builder().token(TELEGRAM_BOT_TOKEN)
+               .post_init(post_init).post_shutdown(post_shutdown).build())
+        app.bot_data["service"] = query_service
+        app.add_handler(MessageHandler(filters.TEXT, handle_message))
+        logger.info("Бот запущен")
         app.run_polling(allowed_updates=Update.ALL_TYPES)
     finally:
         query_service.rag.index_manager.close()

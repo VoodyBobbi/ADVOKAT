@@ -13,10 +13,29 @@ class QueryBuilder:
             elif isinstance(value, list):
                 for part in value:
                     collect(part)
+            elif type(value) in (int, float):
+                terms.append(str(value))
             elif isinstance(value, str) and value.strip().lower() not in ("", "нет", "неизвестно", "другое"):
                 terms.append(value.strip())
 
-        for key in ("action", "events", "objects", "object", "object_value", "location",
-                    "parties", "dates", "terms", "keywords", "victims", "witnesses"):
+        for key in ("action", "events", "objects", "object_value", "location", "victims", "witnesses",
+                    "group_type", "entry_location_type", "violence_danger", "victim_harm_severity",
+                    "vulnerable_victim_type", "weapon", "motive", "intent", "recidivism", "state_of_mind"):
             collect(facts.get(key))
+        if facts.get("group") is True and facts.get("group_type") in (None, "", "неизвестно"):
+            terms.append("группа лиц")
+        for key, term in (
+            ("force_used", "применение насилия"),
+            ("threats", "угроза"),
+            ("pickpocket_from_person", "из одежды сумки или другой ручной клади при потерпевшем"),
+            ("illegal_entry", "незаконное проникновение"),
+            ("vulnerable_victim", "уязвимый потерпевший"),
+            ("abuse_of_official_position", "использование служебного положения"),
+        ):
+            if facts.get(key) is True:
+                terms.append(term)
+        if facts.get("visibility") == "видели":
+            terms.append("в присутствии очевидцев")
+        elif facts.get("visibility") == "не видели":
+            terms.append("незаметно")
         return " ".join(dict.fromkeys(terms))[:500]

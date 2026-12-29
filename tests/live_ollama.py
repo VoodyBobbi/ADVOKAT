@@ -48,8 +48,8 @@ class LocalOllamaTest(unittest.TestCase):
                         valid, answer = validator.validate(raw, sources, query)
                         print(query, answer, sep="\n", flush=True)
                         self.assertTrue(valid, raw)
-                        self.assertIn(name, answer)
-                        self.assertIn("03.04.2025", answer)
+                        self.assertIn("ст. 5", answer)
+                        self.assertNotIn("03.04.2025", answer)
                         self.assertIn(f"{days} календарных дней", answer)
                 query = "Какой срок указан в ст. 99 ТК РФ?"
                 raw, sources = rag.generate_response(query)

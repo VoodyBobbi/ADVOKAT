@@ -33,6 +33,7 @@ class ResponseCache:
                 )
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_created ON cache(created_at)")
+            conn.execute("DELETE FROM cache WHERE created_at <= ?", (time.time() - self.ttl,))
             conn.commit()
 
     def _get_key(self, query: str) -> str:
@@ -44,14 +45,9 @@ class ResponseCache:
         with self._lock:
             with closing(sqlite3.connect(self.db_path)) as conn:
                 row = conn.execute(
-                    "SELECT response, created_at FROM cache WHERE key = ?", (key,)
+                    "SELECT response FROM cache WHERE key = ? AND created_at > ?", (key, time.time() - self.ttl)
                 ).fetchone()
-        if row:
-            response, created_at = row
-            if time.time() - created_at < self.ttl:
-                return response
-            self._delete(key)
-        return None
+        return row[0] if row else None
 
     def set(self, query: str, response: str) -> None:
         key = self._get_key(query)
@@ -63,25 +59,14 @@ class ResponseCache:
                 )
                 conn.commit()
 
-    def _delete(self, key: str) -> None:
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.execute("DELETE FROM cache WHERE key = ?", (key,))
-            conn.commit()
-
     def clear(self) -> None:
         with self._lock:
             with closing(sqlite3.connect(self.db_path)) as conn:
                 conn.execute("DELETE FROM cache")
                 conn.commit()
 
-    def cleanup_expired(self) -> int:
-        cutoff = time.time() - self.ttl
-        with self._lock:
-            with closing(sqlite3.connect(self.db_path)) as conn:
-                cursor = conn.execute("DELETE FROM cache WHERE created_at < ?", (cutoff,))
-                conn.commit()
-                return cursor.rowcount
-
     def size(self) -> int:
         with closing(sqlite3.connect(self.db_path)) as conn:
-            return conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
+            return conn.execute(
+                "SELECT COUNT(*) FROM cache WHERE created_at > ?", (time.time() - self.ttl,)
+            ).fetchone()[0]

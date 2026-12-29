@@ -1,275 +1,142 @@
-"""
-Training module - обучение MT5 на размеченных примерах.
+"""Проверка примеров и локальное дообучение mT5 для поиска по обстоятельствам."""
 
-v4: убрана вся идея "ручной проверки" (is_validated / validate_sample).
-Она не имела смысла — конечные пользователи бота ничего проверять не будут,
-а функция для проверки нигде не была подключена к интерфейсу.
-
-Единственный способ обучения теперь такой:
-1. Кладёшь один или несколько .jsonl файлов с примерами в training_data/
-   (формат каждой строки: {"input": "текст", "output": {...факты по схеме
-   fact_extractor/schema.py...}})
-2. Запускаешь: python fact_extractor/training.py
-3. Скрипт сам находит все .jsonl файлы в training_data/, объединяет их
-   и обучает модель. Никто ничего не "подтверждает" — за качество данных
-   отвечает тот, кто их написал.
-"""
-
-import json
+import argparse
 import logging
 from pathlib import Path
-from typing import List, Dict, Optional
 
-import torch
-from torch.utils.data import Dataset
-from transformers import (
-    AutoTokenizer,
-    AutoModelForSeq2SeqLM,
-    Seq2SeqTrainingArguments,
-    Seq2SeqTrainer,
-)
+from pydantic import ValidationError
+
+if __package__:
+    from .schema import INPUT_TOKENS, OUTPUT_TOKENS, TASK_PREFIX, TrainingExample
+else:  # Поддержка запуска командой python fact_extractor/training.py.
+    from schema import INPUT_TOKENS, OUTPUT_TOKENS, TASK_PREFIX, TrainingExample
 
 logger = logging.getLogger(__name__)
 
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+TRAINING_DIR = PROJECT_DIR / "training_data"
+MODEL_DIR = PROJECT_DIR / "models" / "mt5-finetuned"
 MODEL_NAME = "google/mt5-small"
-TRAINING_DIR = Path("training_data")
-MERGED_FILENAME = "_merged_dataset.jsonl"  # служебный файл, не редактировать руками
+MIN_SAMPLES = 50
+MERGED_FILENAME = "_merged_dataset.jsonl"
 
 
-def merge_datasets(training_dir: str = "training_data", min_samples: int = 50) -> Optional[str]:
-    """
-    Находит все .jsonl файлы в training_data/ и объединяет их в один файл
-    для обучения. Можно положить туда сколько угодно файлов — от одного
-    большого до отдельного файла на каждую статью УК, разбитого по темам
-    разными людьми. Всё, что важно — чтобы в каждой строке были ключи
-    "input" и "output", а "output" — по схеме fact_extractor/schema.py.
-
-    Битые строки/файлы не роняют весь процесс — пропускаются с предупреждением
-    в лог, чтобы было видно, что именно поправить.
-    """
-    training_path = Path(training_dir)
-    files = sorted(f for f in training_path.glob("*.jsonl") if f.name != MERGED_FILENAME)
-
-    if not files:
-        logger.error(f"❌ В {training_dir}/ не найдено ни одного .jsonl файла с примерами")
-        return None
-
-    examples: List[Dict] = []
-    for file in files:
-        added = 0
-        with open(file, "r", encoding="utf-8") as f:
-            for line_num, line in enumerate(f, 1):
-                line = line.strip()
-                if not line:
+def load_examples(training_dir: Path) -> list[TrainingExample]:
+    """Проверить структуру до загрузки модели. Дубликат не должен попадать в контрольную выборку."""
+    examples = {}
+    for path in sorted(training_dir.glob("*.jsonl")):
+        if path.name.casefold() == MERGED_FILENAME:
+            continue
+        with path.open("rb") as stream:
+            for number, line in enumerate(stream, 1):
+                if number == 1:
+                    line = line.removeprefix(b"\xef\xbb\xbf")
+                if not line.strip():
                     continue
                 try:
-                    example = json.loads(line)
-                except json.JSONDecodeError as e:
-                    logger.warning(f"⚠ {file.name}:{line_num} — битый JSON, строка пропущена ({e})")
+                    example = TrainingExample.model_validate_json(line)
+                except ValidationError as exc:
+                    error = exc.errors(include_input=False)[0]
+                    field = ".".join(map(str, error["loc"])) or "JSON"
+                    raise ValueError(f"{path.name}, строка {number}, поле {field} ({error['type']})") from None
+                key = " ".join(example.input.casefold().split())
+                if key in examples:
+                    if example.output.model_dump(exclude_none=True) != examples[key].output.model_dump(exclude_none=True):
+                        raise ValueError(f"{path.name}, строка {number}. У одного рассказа разные наборы фактов.")
                     continue
-                if "input" not in example or "output" not in example:
-                    logger.warning(f"⚠ {file.name}:{line_num} — нет ключей input/output, строка пропущена")
-                    continue
-                examples.append(example)
-                added += 1
-        logger.info(f"📄 {file.name}: {added} примеров")
-
-    logger.info(f"✓ Файлов: {len(files)}, примеров суммарно: {len(examples)}")
-
-    if len(examples) < min_samples:
-        logger.error(
-            f"❌ Недостаточно примеров: {len(examples)}/{min_samples}. "
-            f"Добавь ещё .jsonl файлов (или строк в уже существующие) "
-            f"в {training_dir}/ и запусти скрипт снова."
-        )
-        return None
-
-    merged_file = training_path / MERGED_FILENAME
-    with open(merged_file, "w", encoding="utf-8") as f:
-        for example in examples:
-            f.write(json.dumps(example, ensure_ascii=False) + "\n")
-
-    return str(merged_file)
+                examples[key] = example
+    if not examples:
+        raise ValueError(f"В {training_dir} нет примеров в формате JSONL.")
+    return list(examples.values())
 
 
-class FactExtractionDataset(Dataset):
-    """Датасет для обучения MT5 на извлечение юридических фактов."""
-
-    def __init__(
-        self,
-        jsonl_file: str,
-        tokenizer,
-        max_input_length: int = 512,
-        max_output_length: int = 300,
-    ):
-        self.examples = []
-        self.tokenizer = tokenizer
-        self.max_input_length = max_input_length
-        self.max_output_length = max_output_length
-
-        with open(jsonl_file, "r", encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    example = json.loads(line)
-                    self.examples.append(example)
-
-        logger.info(f"Загружено {len(self.examples)} примеров")
-
-    def __len__(self):
-        return len(self.examples)
-
-    def __getitem__(self, idx):
-        example = self.examples[idx]
-
-        # Входной текст с префиксом задачи (тем же, что в mt5_model.py при инференсе)
-        input_text = f"extract facts: {example['input']}"
-
-        # Выходной текст - JSON
-        output_text = json.dumps(example["output"], ensure_ascii=False)
-
-        # Токенизация входа
-        inputs = self.tokenizer(
-            input_text,
-            max_length=self.max_input_length,
-            truncation=True,
-            padding="max_length",
-            return_tensors="pt",
-        )
-
-        # Токенизация выхода
-        with self.tokenizer.as_target_tokenizer():
-            labels = self.tokenizer(
-                output_text,
-                max_length=self.max_output_length,
-                truncation=True,
-                padding="max_length",
-                return_tensors="pt",
-            )
-
-        return {
-            "input_ids": inputs["input_ids"].squeeze(),
-            "attention_mask": inputs["attention_mask"].squeeze(),
-            "labels": labels["input_ids"].squeeze(),
-            "decoder_attention_mask": labels["attention_mask"].squeeze(),
-        }
+def _encode(examples, tokenizer):
+    """Отбрасывание конца целевого JSON научило бы модель выдавать повреждённые результаты."""
+    encoded = []
+    for i, example in enumerate(examples, 1):
+        inputs = tokenizer(TASK_PREFIX + example.input)
+        labels = tokenizer(text_target=example.output.model_dump_json(exclude_none=True))["input_ids"]
+        if len(inputs["input_ids"]) > INPUT_TOKENS or len(labels) > OUTPUT_TOKENS:
+            raise ValueError(f"Сократите пример {i} в {MERGED_FILENAME}. "
+                             f"Максимум {INPUT_TOKENS} токенов на рассказ, {OUTPUT_TOKENS} на результат.")
+        encoded.append({**inputs, "labels": labels})
+    return encoded
 
 
-class MT5Trainer:
-    """Управляет обучением MT5 на юридических фактах."""
+def train(examples, model_name=MODEL_NAME, output_dir=MODEL_DIR, epochs=3):
+    """Дообучить модель и сохранить её вместе с тем же токенизатором для запуска бота."""
+    import torch
+    from torch.utils.data import DataLoader, random_split
+    from transformers import Adafactor, AutoModelForSeq2SeqLM, AutoTokenizer, DataCollatorForSeq2Seq
 
-    def __init__(self):
-        self.model_name = MODEL_NAME
-        self.tokenizer = None
-        self.model = None
+    torch.manual_seed(42)
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    dataset = _encode(examples, tokenizer)
+    val_size = max(1, len(dataset) // 10)
+    training, validation = random_split(dataset, [len(dataset) - val_size, val_size])
+    # Длина тензоров зависит от текущей пары примеров. Токены заполнения не участвуют в ошибке.
+    collate = DataCollatorForSeq2Seq(tokenizer=tokenizer, label_pad_token_id=-100)
+    train_batches = DataLoader(training, batch_size=2, shuffle=True, collate_fn=collate)
+    val_batches = DataLoader(validation, batch_size=2, collate_fn=collate)
 
-    def train(
-        self,
-        training_file: str,
-        output_dir: str = "models/mt5-finetuned",
-        epochs: int = 3,
-    ) -> str:
-        """
-        Обучает MT5 на размеченных примерах.
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = AutoModelForSeq2SeqLM.from_pretrained(model_name).to(device)
+    optimizer = Adafactor(model.parameters(), lr=3e-4, relative_step=False, scale_parameter=False)
+    logger.info("Устройство %s. Обучение на %d примерах, проверка на %d", device, len(training), len(validation))
+    best_loss = float("inf")
+    for epoch in range(epochs):
+        model.train()
+        for batch in train_batches:
+            optimizer.zero_grad(set_to_none=True)
+            loss = model(**batch.to(device), use_cache=False).loss
+            if not torch.isfinite(loss):
+                raise ValueError("Ошибка обучения вышла за пределы числового диапазона.")
+            loss.backward()
+            optimizer.step()
 
-        Args:
-            training_file: путь к объединённому JSONL файлу (результат merge_datasets)
-            output_dir: где сохранять обученную модель
-            epochs: количество эпох обучения
-
-        Returns:
-            путь к сохраненной модели
-        """
-
-        logger.info(f"🚀 Начинаю обучение MT5...")
-        logger.info(f"📂 Данные: {training_file}")
-        logger.info(f"💾 Сохранится в: {output_dir}")
-
-        # Загружаем базовую модель и токенайзер
-        logger.info(f"📥 Загружаю {self.model_name}...")
-        self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(self.model_name)
-
-        # Подготавливаем датасет
-        dataset = FactExtractionDataset(training_file, self.tokenizer)
-
-        # Разделяем на train/val (90/10)
-        train_size = int(0.9 * len(dataset))
-        val_size = len(dataset) - train_size
-        train_dataset, val_dataset = torch.utils.data.random_split(
-            dataset, [train_size, val_size]
-        )
-
-        # Аргументы обучения
-        training_args = Seq2SeqTrainingArguments(
-            output_dir=output_dir,
-            num_train_epochs=epochs,
-            per_device_train_batch_size=8,
-            per_device_eval_batch_size=8,
-            learning_rate=3e-4,
-            weight_decay=0.01,
-            save_total_limit=2,
-            save_strategy="epoch",
-            eval_strategy="epoch",
-            logging_dir="logs/mt5_training",
-            logging_steps=10,
-            warmup_steps=100,
-            gradient_accumulation_steps=2,
-        )
-
-        # Тренер
-        trainer = Seq2SeqTrainer(
-            model=self.model,
-            args=training_args,
-            train_dataset=train_dataset,
-            eval_dataset=val_dataset,
-            tokenizer=self.tokenizer,
-        )
-
-        # Обучаем
-        logger.info("▶️ Обучение началось...")
-        trainer.train()
-
-        # Сохраняем
-        self.model.save_pretrained(output_dir)
-        self.tokenizer.save_pretrained(output_dir)
-
-        logger.info(f"✅ Обучение завершено!")
-        logger.info(f"✓ Модель сохранена в {output_dir}")
-
-        return output_dir
+        model.eval()
+        total, tokens = 0.0, 0
+        with torch.inference_mode():
+            for batch in val_batches:
+                count = (batch["labels"] != -100).sum().item()
+                total += model(**batch.to(device), use_cache=False).loss.item() * count
+                tokens += count
+        score = total / tokens
+        logger.info("Эпоха %d из %d. Ошибка на контрольной выборке %.4f", epoch + 1, epochs, score)
+        if score < best_loss:
+            model.save_pretrained(output_dir)
+            tokenizer.save_pretrained(output_dir)
+            best_loss = score
+    if best_loss == float("inf"):
+        raise ValueError("Не удалось получить конечное значение ошибки для сохранения модели.")
 
 
-def train_fact_extractor(min_samples: int = 50, epochs: int = 3) -> bool:
-    """Функция для запуска обучения из терминала."""
-    training_file = merge_datasets(min_samples=min_samples)
-    if not training_file:
-        return False
-
-    trainer = MT5Trainer()
-    output_dir = trainer.train(training_file, epochs=epochs)
-
-    logger.info(
-        f"""
-    ✅ ОБУЧЕНИЕ ЗАВЕРШЕНО
-
-    Теперь используй модель:
-    from fact_extractor.mt5_model import MT5FactExtractor
-
-    extractor = MT5FactExtractor(model_path="{output_dir}")
-    facts = extractor.extract("я украл колбасу")
-    """
-    )
-
-    return True
+def main(argv=None, training_dir=TRAINING_DIR) -> int:
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--check", action="store_true", help="Проверить JSONL без загрузки модели и записи файлов.")
+    args = cli.parse_args(argv)
+    try:
+        examples = load_examples(training_dir)
+        logger.info("Уникальных примеров %d. Для обучения требуется %d.", len(examples), MIN_SAMPLES)
+        if args.check:
+            return 0
+        if len(examples) < MIN_SAMPLES:
+            raise ValueError(f"Добавьте ещё {MIN_SAMPLES - len(examples)} примеров в {training_dir}.")
+        merged = training_dir / MERGED_FILENAME
+        with merged.open("w", encoding="utf-8") as stream:
+            for example in examples:
+                stream.write(example.model_dump_json(exclude_none=True) + "\n")
+        train(examples)
+    except ImportError as exc:
+        logger.error("Установите зависимости из requirements-training.txt. %s", exc)
+        return 1
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.error("Обучение или проверка прерваны. %s", exc)
+        return 1
+    logger.info("Обучение завершено. Модель в %s. Перезапустите бота.", MODEL_DIR)
+    return 0
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-
-    ok = train_fact_extractor()
-    if not ok:
-        logger.warning(
-            "⚠ Обучение не запущено. Положи .jsonl файл(ы) с примерами "
-            "в training_data/ (формат: {\"input\": \"...\", \"output\": {...}}, "
-            "ключи output — как в fact_extractor/schema.py) и запусти скрипт снова."
-        )
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    raise SystemExit(main())

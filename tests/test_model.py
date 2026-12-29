@@ -64,7 +64,7 @@ class ConfigurationTests(unittest.TestCase):
                     self.assertEqual(call_chat("advokat", [], **kwargs), "проверка")
                 self.assertEqual(chat.call_args.kwargs, api.call_args.args[1])
                 self.assertEqual(chat.call_args.kwargs["options"], {
-                    "num_ctx": 3072, "num_predict": tokens, "temperature": temp, "top_p": 0.9,
+                    "num_ctx": 3072, "num_predict": tokens, "temperature": temp, "top_p": 0.2,
                 })
             api.reset_mock()
             chat.side_effect = TimeoutError

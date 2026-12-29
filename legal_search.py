@@ -19,8 +19,8 @@ REFERENCES = {
     "section": r"раздел(?:а|е|у)?",
     "appendix": r"приложени[еяи]",
     "clause": r"ч(?:\.|аст[ьи])",
-    "point": r"п(?:\.|ункт(?:а|е|у)?)",
-    "subpoint": r"(?:подп\.|пп\.|подпункт(?:а|е|у)?)",
+    "point": r"п(?:\.|ункт(?:а|е|у)?\b)",
+    "subpoint": r"(?:подп\.|пп\.|подпункт(?:а|е|у)?\b)",
 }
 
 
@@ -45,8 +45,10 @@ def _reference_patterns():
         if key in ("section", "chapter", "appendix"):
             value += "|[ivxlcdm]+"
         if key == "subpoint":
-            value += "|[а-яa-z]"
-        yield key, re.compile(rf'\b{name}\s*[№n]?\s*[«"]?({value})\b', re.I)
+            # В кодексах буква под частью статьи — пункт. Внутри номерного пункта — подпункт.
+            name = rf'(?:{name}|{REFERENCES["point"]}(?=\s*[«"]?[а-яa-z]\b))'
+            value += r"|[а-яa-z](?:\.\d+)*"
+        yield key, re.compile(rf'\b{name}\s*[№n]?\s*[«"]?({value})\b[»"]?', re.I)
 
 
 PATTERNS = dict(_reference_patterns())
@@ -54,7 +56,12 @@ PATTERNS = dict(_reference_patterns())
 
 def references(text):
     text = normalize(text)
-    return {key: set(values) for key, pattern in PATTERNS.items() if (values := pattern.findall(text))}
+    refs = {key: set(values) for key, pattern in PATTERNS.items() if (values := pattern.findall(text))}
+    if "article" in refs and re.search(r"\bпримечани\w*|\bприм\.", text):
+        refs["note"] = refs.pop("point", set())
+        if match := re.search(r"\b(?:примечани\w*|прим\.)\s*(?:№\s*)?(\d+)\b", text):
+            refs["note"].add(match[1])
+    return refs
 
 
 def without_references(text):
@@ -65,6 +72,10 @@ def without_references(text):
 
 def matches_norm(meta, path, refs):
     for key, values in refs.items():
+        if key == "note" and not values:
+            if "note" not in path:
+                return False
+            continue
         value = meta.get(key) or path.get(key) or ""
         if normalize(value) not in values:
             return False
@@ -89,7 +100,9 @@ def source_filter(query):
         refs.pop("clause", None)
     def matches(meta):
         return (
-            (not requested or bool(requested & codes(meta["title"])))
+            not is_commentary(meta)
+            and (not requested or (is_criminal_code(meta) if requested == {"ук"}
+                                   else bool(requested & codes(meta["title"]))))
             and (not number or normalize(number[1]) == normalize(meta["number"]))
             and (not issued or iso_date(issued[1]) == meta["issued"])
             and (not revision or iso_date(revision[1]) == meta["revision"])
@@ -100,12 +113,22 @@ def source_filter(query):
     return matches, refs
 
 
+def is_commentary(meta):
+    return meta.get("commentary") or meta.get("kind") == "комментарий"
+
+
+def is_criminal_code(meta):
+    return not is_commentary(meta) and "ук" in codes(meta["title"]) and meta.get("kind", "кодекс") in ("", "кодекс")
+
+
 def select_ids(docs, query):
     matches, refs = source_filter(query)
     matched_versions = {}
     result = set()
     for key, doc in docs.items():
         meta = doc["meta"]
+        if is_commentary(meta):
+            continue
         version = meta["version"]
         if version not in matched_versions:
             matched_versions[version] = matches(meta)

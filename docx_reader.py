@@ -112,7 +112,7 @@ class _Numbering:
 
 _NOTES = {"footnoteReference": ("footnotes", "Сноска"),
           "endnoteReference": ("endnotes", "Концевая сноска"),
-          "commentReference": ("comments", "Примечание")}
+          "commentReference": ("comments", "Комментарий")}
 
 
 class _Reader:
@@ -127,7 +127,7 @@ class _Reader:
                 if note.get(qn("w:type"), "normal") == "normal":
                     self.notes[name, note.get(qn("w:id"))] = note
 
-    def _inline(self, node):
+    def _inline(self, node, comments):
         for child in node:
             tag = child.tag.rsplit("}", 1)[-1]
             if tag == "t":
@@ -142,10 +142,13 @@ class _Reader:
                 note = self.notes.pop(key, None)
                 if note is not None:
                     body = " ".join(block.text for block in self.blocks(note))
-                    yield f" [{label} {key[1]}. {body}]"
+                    if name == "comments":
+                        comments.append(Block(body, "comment"))
+                    else:
+                        yield f" [{label} {key[1]}. {body}]"
                     self.notes[key] = note
             elif tag not in ("del", "moveFrom", "pPr", "rPr", "instrText", "Fallback"):
-                yield from self._inline(child)
+                yield from self._inline(child, comments)
 
     def _table(self, table):
         headers = {}
@@ -156,7 +159,7 @@ class _Reader:
             for cell in row.findall(qn("w:tc")):
                 props = cell.find(qn("w:tcPr"))
                 width = int(_value(props, "gridSpan", "1"))
-                value = " / ".join(block.text for block in self.blocks(cell))
+                value = " / ".join(block.text for block in self.blocks(cell) if block.kind != "comment")
                 vertical = props.find(qn("w:vMerge")) if props is not None else None
                 if vertical is not None and _value(props, "vMerge") != "restart":
                     value = value or merged.get(col, "")
@@ -177,9 +180,11 @@ class _Reader:
         for el in parent:
             if el.tag == qn("w:p"):
                 prefix, level = self.numbering.prefix(el)
-                text = "".join(self._inline(el)).strip()
+                comments = []
+                text = "".join(self._inline(el, comments)).strip()
                 if text or prefix:
                     yield Block(f"{prefix} {text}".strip(), "paragraph", level)
+                yield from comments
             elif el.tag == qn("w:tbl"):
                 yield from self._table(el)
             elif el.tag in (qn("w:sdt"), qn("w:sdtContent"), qn("w:ins"),

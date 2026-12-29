@@ -1,4 +1,4 @@
-"""Однократная синхронизация DOCX, ChromaDB и BM25 при запуске."""
+"""Синхронизация локальных документов, ChromaDB и BM25."""
 from collections import defaultdict, namedtuple
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -18,12 +18,12 @@ from rank_bm25 import BM25Plus
 from config import (CHROMA_PATH, DOCS_PATH, OLLAMA_EMBED_URL, EMBEDDING_MODEL,
                     EMBED_BATCH_SIZE, HYBRID_SEARCH_VECTOR_TOP_K,
                     HYBRID_SEARCH_BM25_TOP_K, RERANK_TOP_K)
-from docx_reader import read_docx
-from legal_documents import Act, chunk_document, normalize, parse_act
-from legal_search import select_ids
+from document_reader import EXTENSIONS, read_document
+from legal_documents import Act, COMMENT, CRIMINAL_CODE, SECTION, chunk_document, locations, normalize, parse_act
+from legal_search import is_commentary, is_criminal_code, select_ids
 
 logger = logging.getLogger(__name__)
-INDEX_SCHEMA = 4
+INDEX_SCHEMA = 7
 MIN_COMBINED_SCORE = 0.25
 
 
@@ -61,6 +61,56 @@ def _tokens(text):
     return [_lemma(t) for t in re.findall(r"[a-zа-я0-9]+", normalize(text))]
 
 
+def _action_tokens(text):
+    """Сохраняем порядок слов. Совпадение дополнения не тождественно совпадению действия."""
+    return [word for word in _tokens(text) if len(word) > 2 and word not in {"или", "либо", "при", "для"}]
+
+
+# Лексика поиска. Это варианты слов пользователя и не доказательства признаков.
+_LEGAL_TERMS = {
+    "взять": "завладение", "забрать": "завладение", "уехать": "завладение",
+    "машина": "автомобиль", "авто": "автомобиль", "грузовик": "автомобиль",
+    "угрожать": "угроза", "пригрозить": "угроза", "убить": "убийство",
+    "войти": "проникновение", "проникнуть": "проникновение", "ворваться": "проникновение",
+    "квартира": "жилище", "дом": "жилище", "потребовать": "требование",
+    "выложить": "распространение", "опубликовать": "распространение",
+    "сломать": "повреждение", "разбить": "повреждение", "испортить": "повреждение",
+    "похитить": "похищение", "украсть": "хищение", "присвоить": "присвоение",
+    "подделать": "подделка", "изготовить": "изготовление", "скрыть": "сокрытие",
+    "передать": "передача", "получить": "получение", "продать": "сбыт",
+    "срубить": "рубка", "вырубить": "рубка", "лес": "лесной", "незаконно": "незаконный",
+    "загрязнить": "загрязнение", "уничтожить": "уничтожение",
+    "принудить": "принуждение", "разгласить": "разглашение", "разместить": "распространение",
+    "уклоняться": "уклонение", "уклониться": "уклонение", "уплатить": "уплата",
+    "превысить": "превышение", "применить": "применение", "нарушить": "нарушение",
+    "взломать": "доступ", "платить": "уплата", "задержать": "задержание",
+    "удерживать": "лишение", "подслушивать": "переговоры", "опорочить": "клевета",
+}
+_GENERAL = set("гражданин человек другой знакомый лицо свой весь мой этот его тот который быть или либо "
+               "для при если действие совершение совершить деяние преступление российский федерация статья "
+               "также часть закон причинить причинение значительный размер ущерб последствие иметь это такой "
+               "какой что указанный тот незаконный иной использование против после без это сообщить".split())
+
+
+def _article_passages(doc, first_chunk):
+    """Цитировать только целые абзацы, исключая пометки о редакциях и обрывки списков."""
+    spans = locations(doc["meta"])
+    for i, (start, end, path) in enumerate(spans):
+        if i == 0 and not doc["meta"].get("starts_at_boundary", first_chunk):
+            continue
+        if i == len(spans) - 1 and not doc["meta"].get("ends_at_boundary", True):
+            continue
+        text = doc["text"][start:end].strip()
+        if re.match(r"^(?:\(|в ред\.|в редакции|(?:\d+\.\s*)?утратил\w* силу|статья введена|примечани[ея])", text, re.I):
+            continue
+        if ("note" in path or path.get("subpoint") or text.endswith((":", ";")) or
+                re.match(r"^(?:наказыва\w*|\d+(?:\.\d+)*\.\s*(?:те же|то же|деяни\w+, предусмотренн))", text, re.I)):
+            continue
+        if len(spans) > 1 and i == len(spans) - 1 and not text.endswith((".", "!", "?", "-", "–", "—")):
+            continue
+        yield text.rstrip(" ,—–-")
+
+
 @dataclass
 class DocumentInfo:
     name: str
@@ -68,6 +118,7 @@ class DocumentInfo:
     content_hash: str
     act: Act
     count: int
+    annotated: bool = False
 
     @property
     def version(self):
@@ -80,7 +131,8 @@ class DocumentInfo:
 def _select_versions(infos, active):
     groups = defaultdict(list)
     # При добавлении копии с другим именем оставляем уже проиндексированный экземпляр.
-    for info in sorted(infos, key=lambda item: item.version not in active):
+    for info in sorted(infos, key=lambda item: (not item.annotated, item.version not in active,
+                                                not item.name.lower().endswith(".docx"))):
         groups[info.act.identity(info.name)].append(info)
 
     seen = set()
@@ -88,19 +140,40 @@ def _select_versions(infos, active):
         versions = defaultdict(dict)
         for info in group:
             versions[info.act.revision].setdefault(info.content_hash, info)
-        if any(len(values) > 1 for values in versions.values()):
+        latest = versions[max(versions)]
+        if len(latest) > 1:
             logger.warning("Конфликт текстов одной редакции. Акт исключён: %s",
                            ", ".join(item.name for item in group))
             continue
-        selected = next(iter(versions[max(versions)].values()))
+        selected = next(iter(latest.values()))
         if selected.content_hash not in seen:
             seen.add(selected.content_hash)
             yield selected
 
 
+def _content_key(blocks):
+    """Пробелы, поля ссылок и оформление подписей различаются между DOC/DOCX/PDF."""
+    lines = []
+    commentary = False
+    for block in blocks:
+        if block.kind == "comment":
+            continue
+        for line in block.text.splitlines():
+            line = line.strip()
+            if SECTION.match(line):
+                commentary = False
+            elif COMMENT.match(line):
+                commentary = True
+            if not commentary and not re.fullmatch(r"https?://\S+", line):
+                lines.append(line.replace(" | ", " "))
+    text = " ".join(lines) or " ".join(b.text for b in blocks)
+    return _digest(normalize(text).encode())
+
+
 class DocumentIndexManager:
     def __init__(self, collection_name="legal_docs", *, docs_path=None, chroma_path=None,
-                 embedding_fn=None):
+                 embedding_fn=None, require_uk=False):
+        self.require_uk = require_uk
         self.docs_path = Path(docs_path or DOCS_PATH)
         path = Path(chroma_path or CHROMA_PATH)
         self.manifest = path / f"{collection_name}.index.json"
@@ -112,8 +185,14 @@ class DocumentIndexManager:
             name=collection_name, embedding_function=self.embedding_fn
         )
         self.all_docs = {}
+        self.article_starts = {}
         self.bm25_index = None
         self.corpus_version = ""
+        self._snapshot = None
+        self.has_uk = False
+        self._comment_targets = {}
+        self._dispositions = {}
+        self._positions = {}
 
     def close(self):
         self.client.close()
@@ -128,15 +207,35 @@ class DocumentIndexManager:
         except FileNotFoundError:
             pass
         except (ValueError, KeyError, TypeError):
-            logger.warning("Повреждён реестр индекса. Повторно проверяю все DOCX.")
+            logger.warning("Повреждён реестр индекса. Повторно проверяю все документы.")
         return {}, {}
+
+    def _files(self):
+        if not self.docs_path.is_dir():
+            raise RuntimeError(f"Создайте папку {self.docs_path} и положите туда УК РФ (.doc, .docx или .pdf).")
+        for file in sorted(self.docs_path.iterdir(), key=lambda p: p.name.casefold()):
+            if (file.suffix.lower() in EXTENSIONS and not file.name.startswith(("~$", ".~lock."))
+                    and file.is_file() and not file.is_symlink()):
+                yield file
+
+    def _file_state(self):
+        snapshot = []
+        for file in self._files():
+            stat = file.stat()
+            snapshot.append((file.name, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+        return tuple(snapshot)
+
+    def refresh(self):
+        if self._file_state() == self._snapshot:
+            return False
+        before = self.corpus_version
+        self.add_documents()
+        return before != self.corpus_version
 
     def _scan(self, previous):
         infos = []
         pending = {}
-        for file in sorted(self.docs_path.iterdir(), key=lambda p: p.name.casefold()):
-            if file.suffix.lower() != ".docx" or file.name.startswith("~$") or not file.is_file():
-                continue
+        for file in self._files():
             data = file.read_bytes()
             digest = _digest(data)
             old = previous.get(file.name)
@@ -144,18 +243,17 @@ class DocumentIndexManager:
                 infos.append(old)
                 continue
             try:
-                blocks = read_docx(data)
+                blocks = read_document(data, file.name)
+                act = parse_act(blocks, file.name)
+                chunks = chunk_document(blocks)
             except Exception as exc:
                 logger.warning("Файл %s повреждён или пуст, исключён из поиска: %s", file.name, exc)
                 continue
-            act = parse_act(blocks, file.name)
-            chunks = chunk_document(blocks)
             if not chunks:
                 logger.warning("В файле %s не найдено текста для поиска", file.name)
                 continue
-            # Изменённые служебные свойства архива Word не создают конфликт текстов.
-            content = _json([(b.kind, b.level, " ".join(b.text.split())) for b in blocks])
-            info = DocumentInfo(file.name, digest, _digest(content.encode()), act, len(chunks))
+            info = DocumentInfo(file.name, digest, _content_key(blocks), act, len(chunks),
+                                any(d["meta"].get("commentary") for d in chunks))
             pending[info.version] = chunks
             infos.append(info)
         return infos, pending
@@ -165,7 +263,7 @@ class DocumentIndexManager:
             data = (self.docs_path / info.name).read_bytes()
             if _digest(data) != info.sha256:
                 raise RuntimeError(f"Файл {info.name} изменился при запуске. Перезапустите бота.")
-            chunks = chunk_document(read_docx(data))
+            chunks = chunk_document(read_document(data, info.name))
         if not chunks or len(chunks) != info.count:
             raise RuntimeError(f"Неполный текст {info.name}")
         ids = info.ids()
@@ -208,11 +306,19 @@ class DocumentIndexManager:
         return docs, index
 
     def add_documents(self):
-        if not self.docs_path.is_dir():
-            raise RuntimeError(f"Создайте папку {self.docs_path}, положите в неё файлы .docx и перезапустите бота.")
+        self._snapshot = None
+        snapshot = self._file_state()
         previous, files = self._previous_state()
         infos, pending = self._scan(files)
-        selected = sorted(_select_versions(infos, set(previous.get("active", []))), key=lambda item: item.version)
+        if self._file_state() != snapshot:
+            raise RuntimeError("Документы изменились во время чтения. Повторите запрос после записи файлов.")
+        codes = [item for item in infos if CRIMINAL_CODE.fullmatch(item.act.title)
+                 and is_criminal_code(asdict(item.act))]
+        # В рабочем режиме в Chroma и BM25 попадает ровно одна редакция УК.
+        selected = sorted(_select_versions(codes or infos, set(previous.get("active", []))),
+                          key=lambda item: item.version)
+        if self.require_uk and (not codes or len(selected) != 1):
+            raise RuntimeError("Нужен один однозначно определяемый УК РФ в docs. Проверьте текст и редакцию.")
         existing = set(self.collection.get(include=[])["ids"])
         ids = []
         # Новые ID не пересекаются со старыми. После прерывания старый реестр
@@ -240,31 +346,181 @@ class DocumentIndexManager:
         if self.collection.count() != len(ids):
             raise RuntimeError("Состав ChromaDB не совпадает с выбранными редакциями.")
         self.all_docs, self.bm25_index, self.corpus_version = docs, bm25, version
+        self._positions = {key: i for i, key in enumerate(docs)}
+        self.article_starts = {}
+        self._comment_targets = {}
+        self._dispositions = defaultdict(list)
+        uk = {item.version for item in selected if is_criminal_code(asdict(item.act))}
+        self.has_uk = bool(uk)
+        uk_articles = {}
+        for key, doc in docs.items():
+            meta = doc["meta"]
+            if meta.get("article") and not is_commentary(meta) and not meta.get("repealed"):
+                start = self.article_starts.setdefault((meta["version"], meta["heading"]), key)
+                if meta["version"] in uk:
+                    uk_articles.setdefault(meta["article"], key)
+                    for passage in _article_passages(doc, start == key):
+                        self._dispositions[start].append((key, passage))
+        for key, doc in docs.items():
+            meta = doc["meta"]
+            if is_commentary(meta) and meta.get("article") in uk_articles and (
+                    meta["version"] in uk or re.search(r"\b(?:ук\b|уголовн\w* кодекс)", meta["title"], re.I)):
+                self._comment_targets[key] = uk_articles[meta["article"]]
         if not docs:
-            raise RuntimeError(f"Нет пригодных документов. Положите нормативные акты .docx в {self.docs_path} "
-                               "и перезапустите бота.")
+            raise RuntimeError(f"Нет пригодных документов. Положите УК РФ (.doc, .docx или .pdf) в {self.docs_path}.")
+        if all(is_commentary(d["meta"]) for d in docs.values()):
+            raise RuntimeError("Найдены только комментарии. Положите в docs сам текст УК РФ.")
+        if self.require_uk and not uk_articles:
+            raise RuntimeError("В документе УК РФ не найдены статьи. Проверьте текст и формат файла.")
+        for info in selected:
+            if info.version in uk and not info.act.revision:
+                logger.warning("В файле %s не указана дата редакции УК РФ. Актуальность не подтверждена.", info.name)
+        self._snapshot = snapshot
         logger.info("Выбрано актов: %d, фрагментов: %d", len(selected), len(docs))
 
-    def search(self, query, *, scope=None):
+    def search(self, query, *, scope=None, terms="", by_article=False, evidence=None):
         """Ограничения источника и нормы извлекаются только из слов пользователя."""
         allowed, exact = select_ids(self.all_docs, scope if scope is not None else query)
+        if by_article and not exact:
+            special = any(self.all_docs[key]["meta"].get("special_part") for key in allowed)
+            allowed = {key for key in allowed if self.all_docs[key]["meta"].get("article")
+                       and (not special or self.all_docs[key]["meta"].get("special_part"))
+                       and not self.all_docs[key]["meta"].get("repealed")}
         if not allowed:
             return []
         limit = min(HYBRID_SEARCH_VECTOR_TOP_K, len(allowed))
         restriction = {"ids": list(allowed)} if len(allowed) < len(self.all_docs) else {}
-        vectors = self.collection.query(query_texts=[query], n_results=limit, **restriction)
+        vector_query = " ".join(filter(None, (terms, query)))
+        vectors = self.collection.query(query_texts=[vector_query], n_results=limit, **restriction)
         if vectors["distances"] is None:
             raise RuntimeError("Векторный поиск не вернул оценки близости.")
-        scores = {key: 0.6 / (1.0 + distance)
+        # У близких векторов часто почти одинаковые расстояния. Даже лучший из них
+        # не должен вытеснить все совпадения по тексту и названиям статей.
+        scores = {key: 0.3 / (1.0 + distance)
                   for key, distance in zip(vectors["ids"][0], vectors["distances"][0]) if key in allowed}
-        lexical = self.bm25_index.get_scores(_tokens(query))
-        candidates = sorted(((value, key) for key, value in zip(self.all_docs, lexical)
-                             if value > 0 and key in allowed), reverse=True)[:HYBRID_SEARCH_BM25_TOP_K]
-        for value, key in candidates:
-            scores[key] = scores.get(key, 0) + 0.4 * float(value / candidates[0][0])
+        # Термины из короткого запроса оцениваем отдельно от длинного рассказа.
+        for text, weight in [(query, 0.35 if terms else 0.7), (terms, 0.65)]:
+            if not text:
+                continue
+            tokens = {word for word in _tokens(text) if len(word) > 2 or word.isdigit()}
+            lexical = self.bm25_index.get_scores(sorted(tokens))
+            if by_article and not exact:
+                # Комментарий помогает найти соответствующую статью, но не попадает в цитаты.
+                for comment, target in self._comment_targets.items():
+                    if target in allowed:
+                        lexical[self._positions[target]] = max(lexical[self._positions[target]],
+                                                               0.5 * lexical[self._positions[comment]])
+            candidates = [(key, value) for key, value in zip(self.all_docs, lexical)
+                          if value > 0 and key in allowed]
+            candidates.sort(key=lambda pair: pair[1], reverse=True)
+            for key, value in candidates[:HYBRID_SEARCH_BM25_TOP_K]:
+                scores[key] = scores.get(key, 0) + weight * float(value / candidates[0][1])
+
+        excerpts = {}
+        if by_article and not exact:
+            scores, excerpts = self._article_scores(scores, allowed, terms, evidence or query,
+                                                     check_evidence=evidence is not None)
         if exact:
             for key in allowed:
                 scores[key] = scores.get(key, 0) + 1
         ranked = sorted(scores, key=lambda k: (-scores[k], self.all_docs[k]["meta"]["ordinal"], k))
-        return [{"id": key, **self.all_docs[key], "source": self.all_docs[key]["meta"]["source"],
-                 "score": scores[key]} for key in ranked[:RERANK_TOP_K] if scores[key] >= MIN_COMBINED_SCORE]
+        results = []
+        for key in ranked[:RERANK_TOP_K]:
+            if scores[key] < MIN_COMBINED_SCORE:
+                continue
+            doc = self.all_docs[key]
+            result = {"id": key, **doc, "source": doc["meta"]["source"], "score": scores[key]}
+            if key in excerpts:
+                result["excerpt"] = excerpts[key]
+            results.append(result)
+        return results
+
+    def _article_scores(self, scores, allowed, terms, query, *, check_evidence):
+        # Одна статья может занимать несколько мест в выдаче. Сохраняем лучшее совпадение.
+        grouped = {}
+        best = {}
+        for key, score in scores.items():
+            meta = self.all_docs[key]["meta"]
+            start = self.article_starts.get((meta["version"], meta["heading"]), key)
+            if start in allowed and score > grouped.get(start, 0):
+                grouped[start] = score
+                best[start] = key
+
+        # Первые поисковые термины описывают основное действие, следующие — детали.
+        sequences = [_action_tokens(s) for s in re.split(r"[,;:\n(]", terms) if s.strip()]
+        phrases = [set(words) for words in sequences if words]
+        action = sequences[0] if sequences else []
+        original = set(_tokens(query))
+        vocabulary = original | {_LEGAL_TERMS[word] for word in original if word in _LEGAL_TERMS}
+        excerpts = {}
+        for (_, heading), key in self.article_starts.items():
+            if key not in allowed:
+                continue
+            title = SECTION.sub("", heading.rsplit("\n", 1)[-1])
+            ordered = _action_tokens(title)
+            words = set(ordered)
+            if not words:
+                continue
+            rank = next((i for i, phrase in enumerate([original, *phrases]) if words <= phrase), None)
+            # «Угроза убийством» ближе к «Угрозе убийством или ...», чем к «Убийству».
+            depth = min(3, len(action))
+            prefix = depth >= 2 and ordered[:depth] == action[:depth]
+            if prefix:
+                grouped[key] = grouped.get(key, 0) + 1.6
+            if len(words & vocabulary) >= 2 and vocabulary.intersection(ordered[:2]):
+                grouped[key] = grouped.get(key, 0) + min(1.8, 0.7 * len(words & vocabulary))
+            if rank is not None:
+                bonus = 0.15 if rank and len(words) == 1 and action[:1] != ordered else 1.0
+                grouped[key] = grouped.get(key, 0) + bonus / max(1, rank)
+            if self.has_uk and check_evidence:
+                # Части одной статьи могут содержать самостоятельные составы. Оцениваем
+                # предмет и действие по исходному рассказу без поисковых подсказок LLM.
+                choice = self._best_disposition(key, vocabulary - _GENERAL, words)
+                if choice:
+                    weight, target, passage = choice
+                    grouped[target] = grouped.pop(key, 0) + weight
+                    excerpts[target] = passage
+                else:
+                    grouped.pop(key, None)
+                continue
+            if key not in grouped:
+                continue
+            intro = next(_article_passages(self.all_docs[key], True), "")
+            lead = set(_tokens(intro))
+            matched_lead = any(len(p) >= 3 and p <= lead for p in phrases)
+            if matched_lead:
+                grouped[key] += 0.3
+            if intro and (rank is not None or matched_lead or prefix):
+                excerpts[key] = intro
+                continue
+            # Если совпали детали из более поздней части, показываем сам найденный абзац.
+            target = best.get(key, key)
+            passages = _article_passages(self.all_docs[target], target == key)
+            keywords = original.union(*phrases)
+            excerpt = max(passages, key=lambda p: len(keywords.intersection(_tokens(p))), default=intro)
+            if excerpt:
+                if target != key and excerpt != intro:
+                    grouped[target] = grouped.pop(key)
+                    key = target
+                excerpts[key] = excerpt
+        if self.has_uk and check_evidence:
+            # Когда само действие названо, совпадение только по предмету его не заменяет.
+            actions = {_LEGAL_TERMS[t] for t in original if t.endswith(("ть", "ться")) and t in _LEGAL_TERMS}
+            aligned = {key for key, passage in excerpts.items() if actions.intersection(_tokens(passage))}
+            if aligned:
+                grouped = {key: value for key, value in grouped.items() if key in aligned}
+        return grouped, excerpts
+
+    def _best_disposition(self, key, evidence, title):
+        best = None
+        for target, passage in self._dispositions[key]:
+            tokens = [w for w in _action_tokens(passage) if w not in _GENERAL]
+            hits = evidence.intersection(tokens)
+            if not hits or not (hits & title or hits.intersection(tokens[:5]) or len(hits) >= 2):
+                continue
+            weight = sum(min(1.0, self.bm25_index.idf.get(w, 0) / 5) for w in hits)
+            if hits.intersection(tokens[:2]):
+                weight += 0.65
+            if best is None or weight > best[0]:
+                best = (weight, target, passage)
+        return best

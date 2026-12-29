@@ -9,17 +9,22 @@
 logs.db
 cache.db
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
 *.csv
 chroma_db/
+dist/
 
-# Документы (не нужны в git)
+# В репозиторий входит только поставляемый текст УК РФ.
 docs/*
-!docs/.gitkeep
 *.docx
+!/docs/Уголовный кодекс Российской Федерации  от 13.06.1996 N 63-ФЗ.docx
 
 # Обучающие данные (создаются и заполняются автоматически)
-training_data/training.db
+training_data/*.jsonl
+!training_data/dataset.jsonl
 models/
 
 # Логи

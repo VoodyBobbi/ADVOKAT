@@ -19,7 +19,6 @@ EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "nomic-embed-text")
 
 # --- Адреса ---
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
-OLLAMA_CHAT_URL = f"{OLLAMA_URL}/api/chat"
 OLLAMA_EMBED_URL = OLLAMA_URL
 
 # --- Пути к данным ---

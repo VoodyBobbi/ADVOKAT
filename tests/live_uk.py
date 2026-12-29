@@ -1,0 +1,67 @@
+"""Проверка местного УК и модели Ollama без Telegram и рабочих журналов."""
+from pathlib import Path
+import tempfile
+import unittest
+
+from tests.chroma_temp import ChromaTemporaryDirectory
+from tests.test_qualification import COURTYARD, SHOP
+from cache import ResponseCache
+from config import DOCS_PATH
+from db_logger import DatabaseLogger
+from document_index_manager import DocumentIndexManager
+from ollama_client import discover_context, ensure_advokat_model
+from rag import RAGAssistant
+from service import QueryService
+from validator import Validator
+
+
+class LocalCodeTest(unittest.TestCase):
+    def test_followups(self):
+        ensure_advokat_model()
+        with ChromaTemporaryDirectory() as index_dir, tempfile.TemporaryDirectory() as state:
+            index = DocumentIndexManager(docs_path=DOCS_PATH, chroma_path=index_dir, require_uk=True)
+            try:
+                index.add_documents()
+                self.assertTrue(index.has_uk, "Для этой проверки нужен полный УК РФ в docs")
+                context = discover_context()
+                logs = DatabaseLogger(Path(state) / "logs.db")
+                rag = RAGAssistant(index, context, logs, version=index.corpus_version)
+                cache = ResponseCache(Path(state) / "cache.db", version=index.corpus_version)
+                bot = QueryService(rag, cache, logs, Validator(context))
+
+                def ask(text):
+                    answer = bot.answer_query(text, "test", "test", "test")
+                    print(text, answer, sep="\n", flush=True)
+                    self.assertLessEqual(answer.count("?"), 1)
+                    return answer
+
+                self.assertIn("ст. 158", ask(SHOP))
+                price = ask("Товар больше 5000 стоит")
+                self.assertIn("примечаний к ст. 158", price)
+                self.assertNotIn("ст. 159", price)
+                fight = ask(COURTYARD)
+                for wanted in ("ст. 112", "ст. 115", "заключении эксперта"):
+                    self.assertIn(wanted, fight)
+                for excluded in ("ст. 318", "ст. 158", "ст. 167"):
+                    self.assertNotIn(excluded, fight)
+                medium = ask("Эксперт установил вред здоровью средней тяжести.")
+                self.assertIn("ст. 112", medium)
+                self.assertNotIn("ст. 115", medium)
+                self.assertIn("ст. 167", ask("Да, стекло разбито."))
+                quoted = ask("Новая ситуация. Что написано в п. «е.1» ч. 2 ст. 105 УК РФ?")
+                self.assertIn("кровной мести", quoted)
+                self.assertIn("ст. 105, ч. 2, п. «е.1»", quoted)
+                # Для этих действий выбор статьи и части проходит через поиск и модель.
+                passport = ask("Новая ситуация. Мужчина подделал паспорт гражданина Российской Федерации "
+                               "в целях его использования.")
+                self.assertIn("ст. 327, ч. 2", passport)
+                forest = ask("Новая ситуация. Мужчина незаконно срубил деревья в лесу.")
+                self.assertIn("ст. 260, ч. 1", forest)
+                self.assertIn("ущерба", forest)
+                self.assertTrue(forest.endswith("?"))
+                self.assertIn("ст. 260, ч. 2, п. «г»", ask("Ущерб по методике — 65 тысяч рублей."))
+                less = ask("Уточняю. По расчёту ущерб 1500 руб.")
+                self.assertIn("не подтверждён", less)
+                self.assertNotIn("Предварительно", less)
+            finally:
+                index.close()

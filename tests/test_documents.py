@@ -15,6 +15,7 @@ with patch("dotenv.load_dotenv"):
     from docx_reader import Block, read_docx
     from document_index_manager import DocumentIndexManager
     from legal_documents import chunk_document, locations, parse_act
+    from legal_search import references
 
 
 def make_docx(path, *lines):
@@ -48,6 +49,11 @@ class FixedEmbedding(EmbeddingFunction):
 
 
 class ReaderTests(unittest.TestCase):
+    def test_numeric_and_lettered_points(self):
+        for word in ("пункт", "пункта", "пункте", "пункту", "п."):
+            self.assertEqual(references(f"по {word} 2 приказа № 25"), {"point": {"2"}})
+            self.assertEqual(references(f"{word} «г» ч. 2"), {"clause": {"2"}, "subpoint": {"г"}})
+
     def test_code_heading_before_and_after_date(self):
         first = parse_act([Block("1 января 2000 года N 3-ФЗ"), Block("РОССИЙСКАЯ ФЕДЕРАЦИЯ"),
                            Block("ГРАЖДАНСКИЙ КОДЕКС РОССИЙСКОЙ ФЕДЕРАЦИИ"), Block("ЧАСТЬ ПЕРВАЯ"),
@@ -174,7 +180,7 @@ class IndexTests(unittest.TestCase):
         self.assertEqual({d["meta"]["revision"] for d in self.index.all_docs.values()}, {"2021-03-02"})
         self.assertEqual(len(self.index.search("ст. 12")), 1)
         calls = self.embed.calls
-        with patch("document_index_manager.read_docx", side_effect=AssertionError), \
+        with patch("document_index_manager.read_document", side_effect=AssertionError), \
                 patch("document_index_manager.BM25Plus.__init__", side_effect=AssertionError):
             self.index.add_documents()
         self.assertEqual(self.embed.calls, calls)
@@ -264,3 +270,17 @@ class IndexTests(unittest.TestCase):
             self.assertEqual(len(results), 7)
             self.assertEqual({doc["source"] for doc in results}, {source})
         self.assertFalse(self.index.search("ст. 4 ГК РФ"))
+
+    def test_title_match_survives_unrelated_vector_results(self):
+        make_docx(self.root / "test.docx", "Тестовый кодекс РФ от 01.01.2000 № 7",
+                  "Статья 1. Недостача", "(в ред. от 01.01.2020)", "1. Недостача имущества.",
+                  *[f"Статья {n}. Положение об учёте.\nОбщие правила." for n in range(2, 14)])
+        self.index.add_documents()
+        unrelated = [k for k, d in self.index.all_docs.items() if d["meta"].get("article") != "1"][:10]
+        hits = {"ids": [unrelated], "distances": [[0.01] * len(unrelated)]}
+        with patch.object(self.index.collection, "query", return_value=hits):
+            found = self.index.search("Мы не смогли найти товар на складе", terms="недостача",
+                                      by_article=True)
+        self.assertEqual(found[0]["meta"]["article"], "1")
+        self.assertEqual(found[0]["excerpt"], "1. Недостача имущества.")
+        self.assertFalse(self.index.search("предмет", scope="ст. 99", terms="ст. 1 недостача", by_article=True))

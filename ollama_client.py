@@ -66,12 +66,12 @@ def discover_context(model=MODEL_NAME):
     return ModelContext.from_ollama(details, active)
 
 
-def call_chat(model, messages, *, temperature=0.1, max_tokens=1024, num_ctx=4096,
+def call_chat(model, messages, *, temperature=0.0, top_p=0.2, max_tokens=1024, num_ctx=4096,
               timeout=120, response_format=None):
     """Транспорт выбирается до отправки, чтобы не повторить уже выполненную генерацию."""
     payload = {
         "model": model, "messages": messages, "stream": False,
-        "options": {"temperature": temperature, "top_p": 0.9,
+        "options": {"temperature": temperature, "top_p": top_p,
                     "num_predict": max_tokens, "num_ctx": num_ctx},
     }
     if response_format is not None:

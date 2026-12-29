@@ -2,12 +2,20 @@ chromadb>=1.5.9
 python-dotenv>=1.0.0
 python-telegram-bot>=20.0
 ollama>=0.6.5
+pydantic>=2.9,<3
 python-docx>=1.2.0
+legacy-doc>=0.2.1
+striprtf>=0.0.35
+pypdfium2>=4.30
+Pillow>=11.0
+lxml>=5
+winrt-Windows.Media.Ocr; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging; sys_platform == "win32"
+winrt-Windows.Globalization; sys_platform == "win32"
+winrt-Windows.Foundation; sys_platform == "win32"
+winrt-Windows.Foundation.Collections; sys_platform == "win32"
+winrt-Windows.Storage.Streams; sys_platform == "win32"
 rank-bm25>=0.2.2
 pymorphy2>=0.9.1
 pymorphy2-dicts-ru
-torch>=2.0.0
-transformers>=4.30.0
-datasets>=2.10.0
-sentencepiece>=0.1.99
 tiktoken>=0.5.0

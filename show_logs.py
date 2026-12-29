@@ -1,90 +1,47 @@
-"""
-Просмотр логов в терминале PyCharm.
-Запуск: python show_logs.py
-
-Показывает последние 20 диалогов из logs.db
-"""
-import sqlite3
+"""Локальный просмотр журнала, статистики и выгрузка за сегодня."""
+import argparse
 from pathlib import Path
-from datetime import date, timedelta
-import sys
 
-DB_PATH = "logs.db"
-LOGS_DIR = Path("logs")
+from config import DB_PATH
+from db_logger import DatabaseLogger
 
 
-def show_recent(limit: int = 20):
-    if not Path(DB_PATH).exists():
-        print("⚠ Файл logs.db не найден. Запусти бота хотя бы один раз.")
-        return
-
-    conn = sqlite3.connect(DB_PATH)
-    rows = conn.execute("""
-        SELECT timestamp, username, query, response, response_time_ms, is_valid
-        FROM logs ORDER BY timestamp DESC LIMIT ?
-    """, (limit,)).fetchall()
-    conn.close()
-
+def show_recent(logger: DatabaseLogger, limit: int):
+    rows = logger.get_recent(limit)
     if not rows:
-        print("Логов пока нет.")
+        print("Записей пока нет.")
         return
-
-    print(f"\n{'='*70}")
-    print(f"ПОСЛЕДНИЕ {len(rows)} ДИАЛОГОВ")
-    print(f"{'='*70}\n")
-
-    for ts, username, query, response, ms, valid in rows:
-        mark = "✓" if valid else "✗" if valid == 0 else "?"
-        print(f"[{ts[:16]}] {username or '?'} [{mark}] {ms or '?'} мс")
-        print(f"  ❓ {query[:100]}")
-        print(f"  💬 {response[:150]}{'...' if len(response) > 150 else ''}")
-        print()
+    print(f"Последние обращения ({len(rows)})")
+    for timestamp, username, query, response, ms, valid in rows:
+        mark = {1: "принят", 0: "отклонён"}.get(valid, "нет проверки")
+        print(f"[{timestamp[:16]}] {username or '?'} [{mark}] {ms if ms is not None else '?'} мс")
+        print(f"  Вопрос — {query[:100]}{'...' if len(query) > 100 else ''}")
+        print(f"  Ответ — {response[:150]}{'...' if len(response) > 150 else ''}")
 
 
-def show_stats():
-    if not Path(DB_PATH).exists():
-        print("⚠ logs.db не найден.")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", nargs="?", default="20", help="число записей, stats или export")
+    command = parser.parse_args(argv).command
+    if command not in ("stats", "export") and not (command.isdecimal() and 0 < int(command) <= 2**63 - 1):
+        parser.error("Укажите положительное число записей, stats или export.")
+    if not Path(DB_PATH).is_file():
+        print(f"Журнал {DB_PATH} не найден. Запустите бота хотя бы один раз.")
         return
-
-    conn = sqlite3.connect(DB_PATH)
-    total = conn.execute("SELECT COUNT(*) FROM logs").fetchone()[0]
-    cached = conn.execute("SELECT COUNT(*) FROM logs WHERE from_cache=1").fetchone()[0]
-    users = conn.execute("SELECT COUNT(DISTINCT user_id) FROM logs").fetchone()[0]
-    avg_ms = conn.execute("SELECT AVG(response_time_ms) FROM logs WHERE response_time_ms IS NOT NULL").fetchone()[0] or 0
-    invalid = conn.execute("SELECT COUNT(*) FROM logs WHERE is_valid=0").fetchone()[0]
-    conn.close()
-
-    print(f"\n{'='*40}")
-    print(f"СТАТИСТИКА")
-    print(f"{'='*40}")
-    print(f"Всего запросов:       {total}")
-    print(f"Из кеша:              {cached}")
-    print(f"Уникальных юзеров:    {users}")
-    print(f"Среднее время ответа: {int(avg_ms)} мс")
-    print(f"Невалидных ответов:   {invalid}")
-
-
-def export_today():
-    if not Path(DB_PATH).exists():
-        print("⚠ logs.db не найден.")
-        return
-
-    from db_logger import DatabaseLogger
-    logger = DatabaseLogger()
-    path = logger.export_daily_csv(for_date=date.today())
-    if path:
-        print(f"✓ Экспортировано в {path}")
+    logger = DatabaseLogger(DB_PATH)
+    if command == "stats":
+        stats = logger.get_stats()
+        print(f"Всего запросов — {stats['total_requests']}")
+        print(f"Из кэша — {stats['cached_requests']}")
+        print(f"Пользователей — {stats['unique_users']}")
+        print(f"Среднее время ответа — {stats['avg_response_time_ms']} мс")
+        print(f"Ответов не прошли проверку — {stats['invalid_responses']}")
+    elif command == "export":
+        path = logger.export_daily_csv()
+        print(f"Файл сохранён в {path}" if path else "Сегодня записей нет.")
     else:
-        print("Сегодня записей нет.")
+        show_recent(logger, int(command))
 
 
 if __name__ == "__main__":
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "logs"
-
-    if cmd == "stats":
-        show_stats()
-    elif cmd == "export":
-        export_today()
-    else:
-        limit = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 20
-        show_recent(limit)
+    main()
