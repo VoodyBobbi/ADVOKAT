@@ -3,17 +3,72 @@ from decimal import Decimal
 import re
 
 from fact_extractor.dialog import (
-    AGE_QUESTION, AGREEMENT_QUESTION, DAMAGE_QUESTION, DANGER_QUESTION, DUTY_QUESTION,
+    AGE_QUESTION, AGREEMENT_QUESTION, DAMAGE_QUESTION, DANGER_QUESTION, DRIVER_QUESTION,
+    DRIVING_HISTORY_QUESTION, DUTY_QUESTION,
     ENTRUSTED_QUESTION, ENTRY_QUESTION, FIRE_QUESTION, INJURY_QUESTION, INTENT_QUESTION,
     KNOWLEDGE_QUESTION, METHOD_QUESTION, MOVE_QUESTION, OPEN_QUESTION, OWNER_QUESTION, PRICE_QUESTION,
-    PRIOR_QUESTION, PUBLIC_QUESTION, SECRET_QUESTION, SIGNIFICANCE_QUESTION, TAKING_QUESTION,
-    TRANSFER_QUESTION, USE_QUESTION, VIOLENCE_QUESTION,
+    PERSON_FORCE_QUESTION, PRIOR_DRIVING_QUESTION, PRIOR_QUESTION, PUBLIC_QUESTION, SECRET_QUESTION,
+    SIGNIFICANCE_QUESTION, TAKING_QUESTION, TEST_QUESTION, TRANSFER_QUESTION, UNPAID_QUESTION,
+    USE_QUESTION, VIOLENCE_QUESTION,
 )
 from fact_extractor.money import display_rubles, exceeds, ruble_values
 from fact_extractor.schema import GroupType, HarmSeverity, ViolenceDanger, Visibility
 from legal_documents import normalize
 from legal_provisions import Assessment, articles
 from legal_search import references
+
+
+def eligible_candidate(doc, facts, story=""):
+    """Поисковое сходство и подсказки моделей не подтверждают особые признаки."""
+    law = normalize(doc["meta"]["heading"].splitlines()[-1] + " " + doc.get("excerpt", ""))
+    if doc["meta"].get("repealed") or "утратила силу" in law:
+        return False
+    if "заведомо ложное сообщение об акте терроризма" in law:
+        return bool(facts.get("reported_danger"))
+    if "заведомо ложный донос" in law or "клевета" in law:
+        return facts.get("knowing") is not False
+    if "неприкосновенности частной жизни" in law and facts.get("private_secret") is False:
+        return False
+    if "завладение автомобилем" in law and "без цели хищения" in law:
+        return facts.get("temporary_use") is not False
+    if "присвоение или растрата" in law and facts.get("entrusted") is False:
+        return False
+    if "проникновение в жилище" in law and "против воли" in law:
+        return facts.get("against_will") is not False
+    if "представителя власти" in law:
+        return bool(facts.get("official_target") and facts.get("official_duty"))
+    if facts.get("person_taken") and "хищение чужого имущества" in law:
+        return False
+    if "угроза убийством" in law and "основания опасаться" in law:
+        return bool(facts.get("threat_to_life"))
+    if "причинение смерти" in law and facts.get("threats") and not facts.get("death"):
+        return False
+    if "мошенничество" in law and "обмана" in law:
+        return bool(facts.get("deception") and facts.get("transfer") is not False)
+    if "причинение" in law and "вреда здоровью" in law:
+        # Поиск по общей части фразы «вред здоровью» возвращает и привилегированные
+        # составы. Сопоставляем именно диспозицию части, включая альтернативы.
+        part = normalize(doc.get("excerpt", "")) or law
+        levels = {level for level, wording in (
+            (HarmSeverity.SEVERE, "тяжкого"), (HarmSeverity.MEDIUM, "средней тяжести"),
+            (HarmSeverity.LIGHT, "легкого")) if wording in part.split("вреда здоровью")[0]}
+        severity = facts.get("victim_harm_severity")
+        if severity and levels and severity not in levels:
+            return False
+        context = normalize(story)
+        if story and any(cue in part and not re.search(pattern, context) for cue, pattern in (
+            ("аффекта", r"аффект|волнени|внезапн|издевательств|оскорблен|провокац"),
+            ("при превышении пределов необходимой обороны", r"оборон|защищ|отбива|нападен"),
+            ("при превышении мер", r"задерж|пойма|передат\w* полици"),
+        )):
+            return False
+    if "умышленное причинение" in law and "вреда здоровью" in law:
+        return facts.get("state_of_mind") != "неосторожно" and facts.get("victim_harm_severity") != "нет"
+    if "тайное хищение" in law:
+        return not facts.get("taking_denied") and facts.get("visibility") != "видели"
+    if "повреждение чужого имущества" in law:
+        return facts.get("damage") is True and facts.get("damage_intent") is not False
+    return True
 
 
 def _by_definition(book, *terms):
@@ -46,31 +101,49 @@ def _group(result, article, facts):
 
 def _open_taking(result, book, facts, actions):
     dangerous = facts.get("violence_danger")
-    force = facts.get("force_used") or facts.get("threats")
+    force = bool(facts.get("force_used") or facts.get("threats"))
     robbery = _by_definition(book, "открытое хищение")
     assault = _by_definition(book, "нападение в целях хищения", "опасного для жизни")
+    if robbery and facts.get("carried_out"):
+        if facts.get("unpaid") is False:
+            result.exclude(robbery.lead, "Хищение товара не подтверждено")
+            return
+        if "unpaid" not in facts:
+            result.ask(2, UNPAID_QUESTION, robbery.lead)
     if robbery and dangerous != ViolenceDanger.DANGEROUS:
         visible = facts.get("visibility") == Visibility.SEEN
         part = robbery.find("насилия, не опасного") if force else None
-        if not part or dangerous != ViolenceDanger.NOT_DANGEROUS:
-            text = ("Грабёж, если при очевидце действовали заведомо открыто" if visible
-                    else "Грабёж, если имущество забрали открыто")
+        known_open = facts.get("open_taking")
+        if not part or not known_open and dangerous is None:
+            if facts.get("continued_after_notice"):
+                text = "Грабёж. После окрика человек отреагировал и продолжил открыто уносить чужую вещь"
+            elif known_open:
+                text = "Грабёж. Чужое имущество забрали открыто"
+            else:
+                text = ("Грабёж, если при очевидце действовали заведомо открыто" if visible
+                        else "Грабёж, если имущество забрали открыто")
             result.add(robbery.lead, text, article_only=not visible)
         if part:
             detail = "толчок" if "толчок" in actions else "насилие"
             if facts.get("threats"):
                 detail = f"{detail} и угроза" if facts.get("force_used") else "угроза"
-            result.add(part, f"Грабёж без опасности для жизни или здоровья. Указаны {detail}" if " и " in detail
-                       else f"Грабёж с неопасным насилием или его угрозой. Признак — {detail}",
-                       base=robbery.lead, alternative=dangerous is None)
+            if facts.get("carried_out") and detail == "толчок":
+                text = ("Грабёж, если толчок помог удержать неоплаченный товар "
+                        "и не был опасен для жизни или здоровья")
+            else:
+                text = f"Грабёж с неопасным насилием или его угрозой. Признак — {detail}"
+            result.add(part, text, base=robbery.lead, alternative=not known_open and dangerous is None)
+        if facts.get("pulled_item") and "force_used" not in facts and robbery.find("насилия, не опасного"):
+            result.ask(4, PERSON_FORCE_QUESTION, robbery.find("насилия, не опасного"))
         _group(result, robbery, facts)
-    if assault and force and dangerous != ViolenceDanger.NOT_DANGEROUS:
+    if assault and force and (dangerous == ViolenceDanger.DANGEROUS or
+                              dangerous is None and (facts.get("danger_signs") or facts.get("threat_to_life"))):
         result.add(assault.lead, "Разбой — нападение ради хищения с опасным для жизни или здоровья "
                    "насилием либо его угрозой", alternative=dangerous is None)
         if dangerous == ViolenceDanger.DANGEROUS:
             _group(result, assault, facts)
     if force and dangerous is None and (assault or robbery and robbery.find("насилия, не опасного")):
-        result.ask(5, "В чём именно состояло насилие или угроза при хищении?")
+        result.ask(5, DANGER_QUESTION, assault.lead if assault else robbery.find("насилия, не опасного"))
     elif robbery and not force and not facts.get("open_taking"):
         result.ask(25, OPEN_QUESTION)
 
@@ -241,6 +314,52 @@ def _property_loss(result, book, facts, actions):
             _theft(result, book, facts, actions)
 
 
+def _driving(result, book, facts):
+    if "driving" not in facts and not facts.get("driving_context"):
+        return
+    if not (facts.get("possible_intoxication") or "intoxication_established" in facts):
+        return
+    article = _by_definition(book, "управление автомобилем", "в состоянии опьянения",
+                             "подвергнутым административному наказанию")
+    if not article:
+        return
+    lead = article.lead
+    if facts.get("driving") is False:
+        result.exclude(lead, "По уточнению вы не управляли автомобилем")
+        return
+    if facts.get("intoxication_established") is False:
+        result.exclude(lead, "Состояние опьянения при управлении не подтверждено")
+        return
+    if facts.get("prior_impaired") is False:
+        result.exclude(lead, "Нет сведений о требуемом прежнем наказании или судимости")
+        return
+    conviction = article.find("имеющим судимость", "в состоянии опьянения")
+    decision = facts.get("prior_decision")
+    if decision == "судимость" and conviction:
+        result.add(conviction, "Если при управлении установлено опьянение и сохраняется судимость "
+                   "за одно из преступлений, перечисленных в этой части")
+    elif facts.get("prior_impaired"):
+        result.add(lead, "Если установлено управление в состоянии опьянения и сохраняется статус лица, "
+                   "подвергнутого административному наказанию за такое вождение или отказ от медосвидетельствования")
+    else:
+        result.add(lead, "Для квалификации управления в состоянии опьянения требуются сведения "
+                   "о прежнем наказании или судимости", article_only=True)
+    if "driving" not in facts:
+        result.ask(1, DRIVER_QUESTION, lead)
+    if "intoxication_established" not in facts:
+        # Определение может находиться в примечании другой статьи. Проверяем его область действия.
+        number = lead.doc["meta"]["article"]
+        note = next((p for a in book for p in a.parts if "note" in p.path
+                     and "в состоянии опьянения" in p.norm and "медицинского освидетельствования" in p.norm
+                     and number in re.findall(r"\b\d+(?:\.\d+)*\b", p.norm)), None)
+        if note:
+            result.ask(2, TEST_QUESTION, note)
+    if "prior_impaired" not in facts:
+        result.ask(3, DRIVING_HISTORY_QUESTION, lead)
+    elif not decision and conviction:
+        result.ask(4, PRIOR_DRIVING_QUESTION, conviction)
+
+
 def _official_violence(result, book, facts):
     if not (facts.get("official_target") and facts.get("official_duty")):
         return False
@@ -291,7 +410,8 @@ def _injuries(result, book, facts):
             result.ask(2, INJURY_QUESTION)
     for i, (article, label) in enumerate(variants):
         used = facts.get("instrument") and article.find("предметов", "в качестве оружия")
-        text = f"Умышленное причинение {label}" if severity else f"При умышленном причинении {label}"
+        intent = facts.get("state_of_mind") == "умышленно"
+        text = f"Умышленное причинение {label}" if severity and intent else f"При умышленном причинении {label}"
         if used and not i:
             instrument = facts.get("instrument_name", "предмет")
             text += f". Признак — применение предмета как оружия ({instrument})"
@@ -314,7 +434,7 @@ def _damage(result, book, facts):
     if facts.get("damage"):
         fire = facts.get("arson") and facts.get("fire_danger") is not False and article.find("путем поджога")
         text = ("Поджог чужого имущества при подтверждении значительного ущерба и общеопасного способа"
-                if fire else "Умышленное повреждение чужого имущества, если причинён значительный ущерб")
+                if fire else "Если чужое имущество повредили умышленно и причинён значительный ущерб")
         result.add(fire or article.lead, text, base=article.lead)
         if not facts.get("damage_value"):
             result.ask(8, "Какова сумма ущерба от повреждения имущества?")
@@ -472,13 +592,15 @@ def _information(result, book, facts):
                 result.ask(1, SECRET_QUESTION)
 
 
-def assess_case(docs, query, facts, *, asked=()):
+def assess_case(docs, query, facts, *, asked=(), book=None):
     """Проверяем основной состав и дополнительные признаки по одному и тому же акту."""
     if not isinstance(docs, dict) or not docs:
         return None
     actions = {event["action"] for event in facts.get("events", [])}
-    book = articles(docs, query)
+    if book is None:
+        book = articles(docs, query)
     result = Assessment()
+    _driving(result, book, facts)
     _property_loss(result, book, facts, actions)
     if facts.get("death"):
         if facts.get("state_of_mind") == "умышленно" and facts.get("killing"):
@@ -502,7 +624,7 @@ def assess_case(docs, query, facts, *, asked=()):
     ):
         _injuries(result, book, facts)
     _damage(result, book, facts)
-    if result.sources:
+    if result.sources and not result.sources[0].get("excluded"):
         result.sources[0]["case"] = True
     return result.result(asked)
 

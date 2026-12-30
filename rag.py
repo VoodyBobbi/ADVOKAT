@@ -3,7 +3,7 @@ import json
 import logging
 import re
 
-from case_analysis import answer_criteria, assess_case, size_condition, specific_provision
+from case_analysis import answer_criteria, assess_case, eligible_candidate, size_condition, specific_provision
 from config import MODEL_NAME, MAX_MEMORY_MESSAGES, MEMORY_RESTORE_LIMIT
 from context_budget import ANSWER_TOKENS, TERMS_TOKENS, DOCUMENT_RULE, ContextOverflow
 from fact_extractor.circumstances import extract_circumstances
@@ -63,42 +63,6 @@ def _is_case_description(query, history):
     if query.rstrip('»". ').endswith("?") or len(query.split()) < 4:
         return False
     return not re.match(r"^(?:как\w*|что|где|когда|кто|сколько|можно|объясни\w*|расскажи\w*|за что)\b", query, re.I)
-
-
-def _eligible(doc, facts):
-    """Поисковое сходство и подсказки моделей не подтверждают особые признаки."""
-    law = normalize(doc["meta"]["heading"].splitlines()[-1] + " " + doc.get("excerpt", ""))
-    if doc["meta"].get("repealed") or "утратила силу" in law:
-        return False
-    if "заведомо ложное сообщение об акте терроризма" in law:
-        return bool(facts.get("reported_danger"))
-    if "заведомо ложный донос" in law or "клевета" in law:
-        return facts.get("knowing") is not False
-    if "неприкосновенности частной жизни" in law and facts.get("private_secret") is False:
-        return False
-    if "завладение автомобилем" in law and "без цели хищения" in law:
-        return facts.get("temporary_use") is not False
-    if "присвоение или растрата" in law and facts.get("entrusted") is False:
-        return False
-    if "проникновение в жилище" in law and "против воли" in law:
-        return facts.get("against_will") is not False
-    if "представителя власти" in law:
-        return bool(facts.get("official_target") and facts.get("official_duty"))
-    if facts.get("person_taken") and "хищение чужого имущества" in law:
-        return False
-    if "угроза убийством" in law and "основания опасаться" in law:
-        return bool(facts.get("threat_to_life"))
-    if "причинение смерти" in law and facts.get("threats") and not facts.get("death"):
-        return False
-    if "мошенничество" in law and "обмана" in law:
-        return bool(facts.get("deception") and facts.get("transfer") is not False)
-    if "умышленное причинение" in law and "вреда здоровью" in law:
-        return facts.get("state_of_mind") != "неосторожно" and facts.get("victim_harm_severity") != "нет"
-    if "тайное хищение" in law:
-        return not facts.get("taking_denied") and facts.get("visibility") != "видели"
-    if "повреждение чужого имущества" in law:
-        return facts.get("damage") is True and facts.get("damage_intent") is not False
-    return True
 
 
 def _quoted_point(sources, requested):
@@ -179,7 +143,7 @@ class RAGAssistant:
             quote = doc.get("excerpt")
             if not quote:
                 continue
-            if criminal and (not is_criminal_code(meta) or not _eligible(doc, facts)):
+            if criminal and (not is_criminal_code(meta) or not eligible_candidate(doc, facts)):
                 continue
             heading = meta["heading"].splitlines()[-1]
             text = "\n".join(f"{i}. {item}" for i, item in enumerate(conditions(quote), 1)) if criminal else quote

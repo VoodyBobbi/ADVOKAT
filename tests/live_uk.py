@@ -5,6 +5,7 @@ import unittest
 
 from tests.chroma_temp import ChromaTemporaryDirectory
 from tests.test_qualification import COURTYARD, SHOP
+from tests.test_engine import FAMILY
 from cache import ResponseCache
 from config import DOCS_PATH
 from db_logger import DatabaseLogger
@@ -63,5 +64,15 @@ class LocalCodeTest(unittest.TestCase):
                 less = ask("Уточняю. По расчёту ущерб 1500 руб.")
                 self.assertIn("не подтверждён", less)
                 self.assertNotIn("Предварительно", less)
+                self.assertNotIn("ст.", ask("Новая ситуация. Мать снова пропала."))
+                first = ask("Новая ситуация. " + FAMILY)
+                self.assertIn("ст. 157, ч. 1", first)
+                self.assertNotIn("ст. 158", first)
+                self.assertIn("Обязательные работы назначили именно за неуплату алиментов", first)
+                self.assertNotIn("неоднократно", first)
+                second = ask("Да")
+                self.assertIn("ст. 157, ч. 1", second)
+                self.assertIn("в период", second)
+                self.assertNotIn("Обязательные работы назначили", second)
             finally:
                 index.close()

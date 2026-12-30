@@ -1,9 +1,7 @@
 """Синхронизация локальных документов, ChromaDB и BM25."""
-from collections import defaultdict, namedtuple
+from collections import defaultdict
 from dataclasses import asdict, dataclass
-from functools import lru_cache
 import hashlib
-import inspect
 import json
 import logging
 from pathlib import Path
@@ -21,6 +19,7 @@ from config import (CHROMA_PATH, DOCS_PATH, OLLAMA_EMBED_URL, EMBEDDING_MODEL,
 from document_reader import EXTENSIONS, read_document
 from legal_documents import Act, COMMENT, CRIMINAL_CODE, SECTION, chunk_document, locations, normalize, parse_act
 from legal_search import is_commentary, is_criminal_code, select_ids
+from morphology import lemma as _lemma
 
 logger = logging.getLogger(__name__)
 INDEX_SCHEMA = 7
@@ -33,28 +32,6 @@ def _digest(data):
 
 def _json(data):
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-@lru_cache(maxsize=1)
-def _morph():
-    try:
-        # Совместимость pymorphy2 с Python 3.11+.
-        if not hasattr(inspect, "getargspec"):
-            argspec = namedtuple("ArgSpec", "args varargs keywords defaults")
-            inspect.getargspec = lambda func: argspec(*inspect.getfullargspec(func)[:4])
-        import pymorphy2
-        import pymorphy2_dicts_ru
-        return pymorphy2.MorphAnalyzer(path=pymorphy2_dicts_ru.get_path(), lang="ru")
-    except Exception as exc:
-        logger.warning("BM25 работает без лемматизации: %s", exc)
-        return None
-
-
-@lru_cache(maxsize=60000)
-def _lemma(token):
-    if re.search("[а-я]", token) and (analyzer := _morph()) is not None:
-        return analyzer.parse(token)[0].normal_form.replace("ё", "е")
-    return token
 
 
 def _tokens(text):
@@ -85,11 +62,59 @@ _LEGAL_TERMS = {
     "превысить": "превышение", "применить": "применение", "нарушить": "нарушение",
     "взломать": "доступ", "платить": "уплата", "задержать": "задержание",
     "удерживать": "лишение", "подслушивать": "переговоры", "опорочить": "клевета",
+    "дочка": "ребенок", "дочь": "ребенок", "сын": "ребенок", "мама": "родитель", "папа": "родитель",
+    "мать": "родитель", "отец": "родитель", "подделывать": "подделка", "приобрести": "приобретение",
+    "алименты": "средства на содержание", "зарплата": "заработная плата", "директор": "руководитель",
+    "почта": "почтовый", "медик": "медицинский", "жилье": "жилище",
 }
 _GENERAL = set("гражданин человек другой знакомый лицо свой весь мой этот его тот который быть или либо "
                "для при если действие совершение совершить деяние преступление российский федерация статья "
                "также часть закон причинить причинение значительный размер ущерб последствие иметь это такой "
-               "какой что указанный тот незаконный иной использование против после без это сообщить".split())
+               "какой что указанный тот незаконный иной использование против после без это сообщить "
+               "как когда потом мочь только ему себе под над еще очень дело год день месяц несколько "
+               "число некоторый данный кодекс уголовный ответственность наказание случай через она они "
+               "тот этот полный незаконно цель который также так год раз два уже один".split())
+
+
+def _search_words(words):
+    """Поисковые синонимы не попадают в рассказ, извлечённые факты или текст выдачи."""
+    return {term for word in words if word in _LEGAL_TERMS for term in _action_tokens(_LEGAL_TERMS[word])}
+
+
+def has_textual_basis(story, passage, title):
+    """Отсекаем совпадения только по должности, предмету или части устойчивого оборота.
+
+    У одного слова пользователя может быть многословное раскрытие. Такое раскрытие
+    учитываем один раз и только целиком. Это проверка кандидата перед сопоставлением.
+    """
+    words = _action_tokens(passage)
+    tokens = set(words) - _GENERAL
+    source = set(_action_tokens(story)) - _GENERAL
+    # Не используем явно отрицаемое сказуемое как совпадение с положительным действием.
+    # «Не платит» при этом сохраняет связь с «неуплатой».
+    for raw in re.findall(r"\bне\s+([а-я]+)", normalize(story)):
+        verb = _lemma(raw)
+        if verb.endswith(("ть", "ться")):
+            source.discard(verb)
+            source.add("не" + _LEGAL_TERMS.get(verb, verb))
+    anchors = set()
+    # В длинной диспозиции два общих слова могут относиться к периферийному условию.
+    # Требуем связь с заголовком, действием либо устойчивой фразой из самой нормы.
+    core = (set(_action_tokens(title)) | set(words[:4])) - _GENERAL
+    phrase = False
+    action = False
+    for word in source:
+        expansion = _action_tokens(_LEGAL_TERMS.get(word, ""))
+        if word in tokens:
+            anchors.add(word)
+        elif expansion and any(words[i:i + len(expansion)] == expansion for i in range(len(words))):
+            anchors.add(expansion[0])
+            phrase |= len(expansion) > 1
+            action |= word.endswith(("ть", "ться"))
+    # Название роли и её производное, например «суд» и «судебный», — одно основание.
+    independent = {w[:3] if len(w) >= 3 else w for w in anchors}
+    return len(independent) >= 2 and (phrase or action or len(anchors & core) >= 2
+                                      or bool(words and words[0] in anchors))
 
 
 def _article_passages(doc, first_chunk):
@@ -404,7 +429,7 @@ class DocumentIndexManager:
                 continue
             tokens = {word for word in _tokens(text) if len(word) > 2 or word.isdigit()}
             lexical = self.bm25_index.get_scores(sorted(tokens))
-            if by_article and not exact:
+            if by_article and not exact and not self.require_uk:
                 # Комментарий помогает найти соответствующую статью, но не попадает в цитаты.
                 for comment, target in self._comment_targets.items():
                     if target in allowed:
@@ -448,10 +473,12 @@ class DocumentIndexManager:
 
         # Первые поисковые термины описывают основное действие, следующие — детали.
         sequences = [_action_tokens(s) for s in re.split(r"[,;:\n(]", terms) if s.strip()]
+        if self.has_uk and check_evidence:
+            return self._case_candidates(grouped, allowed, query, sequences)
         phrases = [set(words) for words in sequences if words]
         action = sequences[0] if sequences else []
         original = set(_tokens(query))
-        vocabulary = original | {_LEGAL_TERMS[word] for word in original if word in _LEGAL_TERMS}
+        vocabulary = original | _search_words(original)
         excerpts = {}
         for (_, heading), key in self.article_starts.items():
             if key not in allowed:
@@ -472,17 +499,6 @@ class DocumentIndexManager:
             if rank is not None:
                 bonus = 0.15 if rank and len(words) == 1 and action[:1] != ordered else 1.0
                 grouped[key] = grouped.get(key, 0) + bonus / max(1, rank)
-            if self.has_uk and check_evidence:
-                # Части одной статьи могут содержать самостоятельные составы. Оцениваем
-                # предмет и действие по исходному рассказу без поисковых подсказок LLM.
-                choice = self._best_disposition(key, vocabulary - _GENERAL, words)
-                if choice:
-                    weight, target, passage = choice
-                    grouped[target] = grouped.pop(key, 0) + weight
-                    excerpts[target] = passage
-                else:
-                    grouped.pop(key, None)
-                continue
             if key not in grouped:
                 continue
             intro = next(_article_passages(self.all_docs[key], True), "")
@@ -503,24 +519,57 @@ class DocumentIndexManager:
                     grouped[target] = grouped.pop(key)
                     key = target
                 excerpts[key] = excerpt
-        if self.has_uk and check_evidence:
-            # Когда само действие названо, совпадение только по предмету его не заменяет.
-            actions = {_LEGAL_TERMS[t] for t in original if t.endswith(("ть", "ться")) and t in _LEGAL_TERMS}
-            aligned = {key for key, passage in excerpts.items() if actions.intersection(_tokens(passage))}
-            if aligned:
-                grouped = {key: value for key, value in grouped.items() if key in aligned}
         return grouped, excerpts
 
-    def _best_disposition(self, key, evidence, title):
-        best = None
-        for target, passage in self._dispositions[key]:
-            tokens = [w for w in _action_tokens(passage) if w not in _GENERAL]
-            hits = evidence.intersection(tokens)
-            if not hits or not (hits & title or hits.intersection(tokens[:5]) or len(hits) >= 2):
+    def _case_candidates(self, grouped, allowed, evidence, sequences):
+        """По одной самостоятельной диспозиции на статью. Расширение даёт кандидатов, не факты."""
+        original = set(_action_tokens(evidence))
+        vocabulary = (original | _search_words(original)) - _GENERAL
+        actions = _search_words(t for t in original if t.endswith(("ть", "ться"))) - _GENERAL
+        phrases = [set(seq) - _GENERAL for seq in sequences if seq]
+        # Устойчивое сочетание, полученное из одного разговорного слова, значимее
+        # отдельных совпадений по профессии или времени.
+        phrases.extend(set(_action_tokens(_LEGAL_TERMS[t])) for t in original
+                       if t in _LEGAL_TERMS and " " in _LEGAL_TERMS[t])
+        phrases = [p for p in phrases if p]
+        candidates = []
+        matched_objects = set()
+        for (_, heading), start in self.article_starts.items():
+            if start not in allowed:
                 continue
-            weight = sum(min(1.0, self.bm25_index.idf.get(w, 0) / 5) for w in hits)
-            if hits.intersection(tokens[:2]):
-                weight += 0.65
-            if best is None or weight > best[0]:
-                best = (weight, target, passage)
-        return best
+            title = set(_action_tokens(SECTION.sub("", heading.rsplit("\n", 1)[-1]))) - _GENERAL
+            title_hits = vocabulary & title
+            named = bool(title) and (title <= vocabulary or title in phrases)
+            best = None
+            for target, passage in self._dispositions[start]:
+                tokens = [w for w in _action_tokens(passage) if w not in _GENERAL]
+                words = set(tokens)
+                hits = vocabulary & words
+                direct = len(hits) >= 2 or hits.intersection(tokens[:5]) or hits & title
+                # Для свободного перефразирования важна фраза целиком. Одного слова
+                # расширителя достаточно только для точного названия статьи.
+                phrase = max((len(p) for p in phrases if p <= words), default=0)
+                if not (direct or named or phrase >= 2 or len(title_hits) >= 2):
+                    continue
+                weight = sum(min(1.0, self.bm25_index.idf.get(w, 0) / 5) for w in hits)
+                weight += 0.65 * bool(hits.intersection(tokens[:2])) + 1.0 * bool(hits & actions)
+                weight += min(1.8, 0.7 * len(title_hits)) + 1.3 * named
+                if phrase >= 2:
+                    weight += min(1.5, 0.4 * phrase)
+                if best is None or weight > best[0]:
+                    best = (weight, target, passage, hits)
+            if best is not None:
+                weight, target, passage, hits = best
+                if hits & actions:
+                    matched_objects.update(hits - actions)
+                candidates.append((target, passage, weight + grouped.get(start, 0), hits, named))
+
+        scores, excerpts = {}, {}
+        for target, passage, score, hits, named in candidates:
+            # Например, при явной подделке удостоверения не заменяем действие
+            # на выдачу только из-за общего дополнения. Другие действия сохраняем.
+            if not named and len(hits) == 1 and hits <= matched_objects:
+                continue
+            scores[target] = score
+            excerpts[target] = passage
+        return scores, excerpts

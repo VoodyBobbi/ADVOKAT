@@ -10,6 +10,15 @@ TRANSFER_QUESTION = "Владелец передал имущество имен
 DUTY_QUESTION = "Нападение было связано с исполнением потерпевшим должностных обязанностей?"
 INJURY_QUESTION = "Какая степень вреда здоровью указана в заключении эксперта?"
 DANGER_QUESTION = "Было ли насилие опасным для жизни или здоровья?"
+PERSON_FORCE_QUESTION = "Кроме рывка за вещь, применяли ли силу к самому потерпевшему?"
+UNPAID_QUESTION = "Был ли среди вынесенных вещей неоплаченный товар из магазина?"
+DRIVER_QUESTION = "В этот раз именно вы управляли автомобилем?"
+TEST_QUESTION = ("Опьянение установили при освидетельствовании или был отказ выполнить законное "
+                 "требование пройти медицинское освидетельствование?")
+PRIOR_DRIVING_QUESTION = ("Какое решение было по прошлому эпизоду — административное наказание "
+                          "или обвинительный приговор суда?")
+DRIVING_HISTORY_QUESTION = ("Было ли раньше наказание за вождение в состоянии опьянения "
+                            "или отказ от медицинского освидетельствования?")
 OPEN_QUESTION = "Было ли тому, кто забрал имущество, понятно, что окружающие видят хищение?"
 METHOD_QUESTION = "Как забрали имущество — незаметно, открыто или его передал сам владелец?"
 PRICE_QUESTION = "Какова общая стоимость пропавшего имущества в рублях?"
@@ -35,6 +44,11 @@ _YES_NO = {
     DUTY_QUESTION: "official_duty",
     OPEN_QUESTION: "open_taking",
     DANGER_QUESTION: "danger",
+    PERSON_FORCE_QUESTION: "force_used",
+    UNPAID_QUESTION: "unpaid",
+    DRIVER_QUESTION: "driving",
+    TEST_QUESTION: "intoxication_established",
+    DRIVING_HISTORY_QUESTION: "prior_impaired",
     AGE_QUESTION: "known_age",
     ENTRY_QUESTION: "against_will",
     ENTRUSTED_QUESTION: "entrusted",
@@ -48,22 +62,32 @@ _YES_NO = {
     SECRET_QUESTION: "private_secret",
 }
 _CONTINUATION = re.compile(
-    r"^(?:а|и|еще|да|нет|тогда|уточн\w*|дополн\w*|продолж\w*|по этому поводу|"
+    r"^(?:а если|а что|а он|и он|еще|тогда|уточн\w*|дополн\w*|продолж\w*|по этому поводу|"
     r"на самом деле|оказывается|по заключению|эксперт\w*|выяснилось|поправка|ошиб\w*|"
     r"стоимост\w*|цена|сумма|ущерб|вред|по экспертизе|врач|теперь|потом|после этого|"
     r"на (?:записи|видео|камере)|по записям|по словам (?:свидетел\w*|очевидц\w*))\b", re.I,
 )
 
 
-def standalone_story(text):
+def standalone_story(text, *, within_turn=False):
     """Самостоятельный рассказ отделяем от дополнений, в том числе длинных."""
     clean = text.casefold().replace("ё", "е").strip()
     if _CONTINUATION.match(clean):
         return False
+    # Вводное «да» в новом рассказе не обязательно отвечает на прошлый вопрос.
+    intro = re.match(r"^(?:да|нет|а|и)\b[.,!\s]*", clean)
+    if intro:
+        clean = clean[intro.end():]
+        if len(clean.split()) < 8 or _CONTINUATION.match(clean):
+            return False
     length = len(clean.split())
     if clean.startswith(('«', '"')) and clean.rstrip(".!?").endswith(('»', '"')) and length >= 12:
         return True
     facts = extract_circumstances(clean)
+    if facts.get("driving_context") or facts.get("driving") and facts.get("possible_intoxication"):
+        return True
+    if intro and not re.search(r"[.!?]\s+", clean):
+        return False
     if any(facts.get(key) for key in ("report_crime", "confinement", "person_taken", "misappropriation",
                                        "killing", "home_entry", "vehicle_use", "demand_property", "correspondence",
                                        "threat_to_life", "spread")):
@@ -73,19 +97,27 @@ def standalone_story(text):
             facts.get("missing_property") or facts.get("deception") and facts.get("transfer")):
         if facts.keys() & {"object_value", "damage_value", "victim_harm_severity", "damage", "expert_pending"}:
             return False
-    elif re.match(r"^(?:меня|у меня|вчера|в магазине|сосед\w*|незнаком\w*|какой-то|мужчин\w*|"
+    elif re.match(r"^(?:меня|у меня|вчера|в магазине|сосед\w*|незнаком\w*|какой-то|мужчин\w*|парень|девушк\w*|"
                   r"прохожий|водител\w*)\b", clean):
         return True
-    return length >= 8 and bool(re.search(r"[.!?]\s+|,\s+(?:а|но|и)\s+", clean))
+    # Внутри рассказа длина фразы и союз сами по себе не подтверждают смену события.
+    return not within_turn and length >= 8 and bool(re.search(r"[.!?]\s+|,\s+(?:а|но|и)\s+", clean))
 
 
 def _short_reply(text, last_answer):
     """«Да» относится только к последнему заданному программой закрытому вопросу."""
     reply = text.casefold().replace("ё", "е").strip(" .!,")
-    if reply in {"да", "нет", "не было", "были", "было"} or reply.startswith(("да,", "нет,")):
+    if last_answer.endswith(PRIOR_DRIVING_QUESTION):
+        if re.search(r"\b(?:административн\w*|постановление|по коап)\b", reply):
+            return {"prior_decision": "административное"}
+        if re.search(r"\b(?:приговор\w*|уголовн\w*|судим\w*)\b", reply):
+            return {"prior_decision": "судимость"}
+    if last_answer.endswith(PERSON_FORCE_QUESTION) and re.search(r"\bтолько (?:за )?(?:вещь|сумку|рюкзак)\b", reply):
+        return {"force_used": False}
+    if reply in {"да", "нет", "не было", "были", "было"} or reply.startswith(("да,", "нет,", "да.", "нет.")):
         for question, key in _YES_NO.items():
             if last_answer.endswith(question):
-                yes = reply.split(",")[0] in {"да", "были", "было"}
+                yes = re.split("[,.]", reply, maxsplit=1)[0] in {"да", "были", "было"}
                 if key == "danger":
                     return {"violence_danger": "опасное для жизни" if yes else "не опасное для жизни"}
                 if key == "open_taking":
@@ -144,6 +176,7 @@ def case_facts(query, observed, history):
             events = [e for e in events if e["action"] not in {"толчок", "удар", "захват"}]
             facts.pop("instrument", None)
             facts.pop("instrument_name", None)
+            facts.pop("violence_danger", None)
         if updates.get("taking_denied"):
             events = [e for e in events if e["action"] != "завладение"]
             for key in ("missing_property", "pickpocket_from_person", "concealment"):

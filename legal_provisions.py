@@ -109,6 +109,11 @@ class Assessment:
     def ask(self, priority, question, basis=None):
         self.questions.setdefault(priority, (question, basis))
 
+    def exclude(self, provision, reason):
+        """Показываем, почему проверенная статья пока не подходит."""
+        self.add(provision, reason, article_only=True)
+        self.sources[-1]["excluded"] = True
+
     def refine(self, provision, text, base, *, keep_reason=False):
         """При наличии квалифицирующего признака заменяем исходный состав тем же эпизодом."""
         for i, source in enumerate(self.sources):

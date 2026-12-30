@@ -7,6 +7,7 @@ from context_budget import ContextOverflow
 from fact_extractor.circumstances import extract_circumstances
 from fact_extractor.query_builder import QueryBuilder
 from legal_search import codes
+from qualification import NO_MATCH, is_case, qualify
 from validator import INSUFFICIENT
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,10 @@ class QueryService:
         self.training_logger = training_logger
         self.version_for = version_for
 
+    @property
+    def uk_mode(self):
+        return getattr(self.rag.index_manager, "require_uk", False) is True
+
     def _hints(self, user_id, query, observed):
         suggestions = {}
         if self.fact_extractor:
@@ -94,6 +99,9 @@ class QueryService:
                                       query, re.I)):
                 return False, "Одной суммы для квалификации недостаточно. Что произошло с имуществом?"
             hints = self._hints(user_id, query, observed)
+            if self.uk_mode and is_case(query, history):
+                return qualify(self.rag.index_manager, self.rag.model_name, self.rag.context,
+                               query, history, hints, self.validator)
             raw, fragments = self.rag.generate_response(query, user_id, hints, facts=observed, history=history)
             valid, answer = self.validator.validate(raw, fragments, query, history)
             return valid, answer if valid else INSUFFICIENT
@@ -127,7 +135,7 @@ class QueryService:
         from_cache = answer is not None
         valid = True
         if not from_cache:
-            questions = _questions(query)
+            questions = [query] if self.uk_mode and is_case(query, history) else _questions(query)
             replies = []
             context = list(history)
             for number, question in enumerate(questions, 1):
@@ -138,7 +146,7 @@ class QueryService:
                 if verified:
                     context.append({"role": "assistant", "content": reply})
             answer = "\n\n".join(replies)
-            if valid and not history:
+            if valid and not history and not answer.startswith(NO_MATCH):
                 self.cache.set(query, answer)
 
         self.rag.remember(user_id, query, answer if valid else None)

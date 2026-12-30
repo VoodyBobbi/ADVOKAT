@@ -9,9 +9,14 @@ from document_index_manager import DocumentIndexManager
 from ollama_client import discover_context, ensure_advokat_model
 from rag import CASE_PROMPT, QUALIFY_PROMPT, RAGAssistant, SEARCH_EXPANSION_PROMPT, SYSTEM_PROMPT
 from service import QueryService
-from validator import CHECK_CASE, CHECK_SYSTEM, Validator
+from validator import CHECK_CASE, CHECK_SYSTEM, INDEPENDENT_CHECK, Validator
+from fact_extractor.semantics import SCENE_PROMPT
+from qualification import COMPARE, EXAMINE
 
 logger = logging.getLogger(__name__)
+
+# При изменении правил прежняя квалификация не должна возвращаться из кэша и журнала.
+QUALIFICATION_VERSION = "4"
 
 
 def initialize_system() -> QueryService:
@@ -26,9 +31,9 @@ def initialize_system() -> QueryService:
         raise
     def version_for(corpus_version):
         return hashlib.sha256(":".join((
-            corpus_version, MODEL_NAME, digest, SYSTEM_PROMPT, SEARCH_EXPANSION_PROMPT,
+            corpus_version, QUALIFICATION_VERSION, MODEL_NAME, digest, SYSTEM_PROMPT, SEARCH_EXPANSION_PROMPT,
             CASE_PROMPT, QUALIFY_PROMPT,
-            CHECK_CASE, CHECK_SYSTEM,
+            CHECK_CASE, CHECK_SYSTEM, SCENE_PROMPT, COMPARE, EXAMINE, INDEPENDENT_CHECK,
         )).encode()).hexdigest()
 
     version = version_for(index.corpus_version)
