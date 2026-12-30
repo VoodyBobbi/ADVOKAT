@@ -4,43 +4,14 @@ import re
 import time
 
 from context_budget import ContextOverflow
-from fact_extractor.circumstances import extract_circumstances
+from fact_extractor.circumstances import extract_circumstances, item_question
+from fact_extractor.dialog import extract_topic_reset_query as _extract_topic_reset_query
 from fact_extractor.query_builder import QueryBuilder
 from legal_search import codes
 from qualification import NO_MATCH, is_case, qualify
 from validator import INSUFFICIENT
 
 logger = logging.getLogger(__name__)
-
-TOPIC_RESET_PATTERNS = [
-    re.compile(pattern, re.IGNORECASE)
-    for pattern in [
-        r"^(?:(?:ок(?:ей)?|хорошо|ладно)[\s.,!]+)?давай(?:те)?\s+"
-        r"(?:другую|новую)(?:\s+(?:ситуацию|тему|историю))?(?=\s*[:,.!?—–-]|\s*$)",
-        r"\bнов(?:ая|ую)\s+ситуац(?:ия|ию|ии)\b",
-        r"\bнов(?:ая|ую)\s+тем(?:а|у|е)\b",
-        r"\b(?:нов(?:ый|ого)|друг(?:ой|ого))\s+случа(?:й|я)\b",
-        r"\b(?:новое|другое)\s+дело\b",
-        r"\bдруг(?:ая|ую)\s+ситуац(?:ия|ию|ии)\b",
-        r"\bдруг(?:ая|ую)\s+тем(?:а|у|е)\b",
-        r"\bнач(?:нем|нём|ать)\s+заново\b",
-        r"\bс\s+нуля\b",
-        r"\bочисти\s+память\b",
-        r"\bсбрось\s+память\b",
-        r"\bзабудь\s+прошл(?:ое|ую)\b",
-        r"\bне\s+связано\s+с\s+прошл",
-    ]
-]
-
-
-def _extract_topic_reset_query(query: str) -> tuple[bool, str]:
-    query = query.strip()
-    for pattern in TOPIC_RESET_PATTERNS:
-        match = pattern.match(query)
-        if match:
-            rest = query[match.end():].lstrip(" \t\n\r.,:;!?—–-")
-            return True, rest
-    return False, query
 
 
 def _questions(query):
@@ -93,7 +64,12 @@ class QueryService:
         try:
             if getattr(self.rag.index_manager, "has_uk", False) is True and codes(query) - {"ук"}:
                 return False, "Квалификация доступна только по УК РФ из папки docs."
+            if self.uk_mode and not history and (question := item_question(query)):
+                return True, question
             observed = extract_circumstances(query)
+            if self.uk_mode and not history and observed.get("animal_harm") and not observed.get("death"):
+                if not any(event["action"] in {"перелом", "травма"} for event in observed.get("events", ())):
+                    return True, "Что известно о состоянии животного после случившегося, есть ли у него травмы?"
             if (not history and observed.keys() == {"object_value"} and len(query.split()) <= 5
                     and not re.search(r"\b(?:укра\w*|хищени\w*|краж\w*|перев\w*|получ\w*|наказани\w*)\b|\?",
                                       query, re.I)):

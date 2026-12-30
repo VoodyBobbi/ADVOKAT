@@ -8,6 +8,7 @@ from fact_extractor.circumstances import statements
 from fact_extractor.money import extract_price
 from legal_documents import normalize
 from legal_provisions import Provision, conditions
+from morphology import lemma
 
 
 def omission_evidence(provision, fragments):
@@ -136,7 +137,13 @@ def requirements(candidate, selected, story):
             result.append(Requirement("Условия освобождения от ответственности", p, "release", priority=5,
                                       anchor=r"погасил\w*|возместил\w*|выплатил\w*|добровольн\w*|освобожд\w*"))
         elif not p.doc["meta"].get("special_part") and "не является преступлением" in p.norm:
-            result.append(Requirement("Обстоятельства, исключающие преступность деяния", p, "exclusion"))
+            if "в состоянии необходимой обороны" in p.norm:
+                result.append(Requirement("Защита от продолжающегося посягательства", p, "exclusion",
+                                          question="Когда вы ответили силой, нападение ещё продолжалось или уже закончилось?",
+                                          anchor=r"продолжа\w*|закончил\w*|прекратил\w*|оборон\w*|защища\w*|отбива\w*",
+                                          priority=0))
+            else:
+                result.append(Requirement("Обстоятельства, исключающие преступность деяния", p, "exclusion"))
     # Неделимые диспозиции тоже проверяются по полному тексту, включая субъект и способ.
     result.append(Requirement("Соответствие деяния, предмета, субъекта и потерпевшего диспозиции", main,
                               key="scope"))
@@ -160,7 +167,14 @@ def assess(req, value, fragments, candidate):
         status = Status.CONFIRMED if normalize(answer.quote).startswith("да") else Status.CONTRADICTED
     elif evidence and (not req.anchor or re.search(req.anchor, normalize(evidence.quote))):
         status = Status.CONFIRMED if value.startswith("+") else Status.CONTRADICTED
-        if req.key == "scope" and not has_textual_basis(evidence.quote, req.norm.quote, ""):
+        if req.key == "scope" and candidate.semantic_only:
+            # Для пересказа без буквального совпадения нужна утвердительная реплика.
+            # Поисковые термины и вопрос бота никогда не участвуют в проверке.
+            text = normalize(evidence.quote)
+            negated = any(lemma(word).endswith(("ть", "ться")) for word in re.findall(r"\bне\s+([а-я]+)", text))
+            if not statements(text) or negated and not omission_evidence(req.norm, (evidence,)):
+                status = Status.UNKNOWN
+        elif req.key == "scope" and not has_textual_basis(evidence.quote, req.norm.quote, ""):
             # Например, отрицание ответа на звонки не опровергает исполнение иной обязанности.
             status = Status.UNKNOWN
         if re.search(r"\b(?:может быть|возможно|наверное|кажется|предположительно|не знаю)\b",
@@ -192,6 +206,8 @@ def short_reason(candidate, checks):
         if any(c.name == "Обязанность по решению суда" and c.status == Status.CONFIRMED for c in checks):
             head += " по решению суда"
         return head
-    if len(phrase) > 140 or len(phrase.split()) < 2:
+    if len(phrase) > 140 or len(phrase.split()) < 2 or candidate.semantic_only:
         phrase = candidate.article.title.capitalize()
-    return "Проверяется соответствие признакам «" + phrase[:175].rstrip() + "»"
+    if len(phrase) > 175:
+        phrase = phrase[:175].rsplit(" ", 1)[0].rstrip(",") + "…"
+    return "Проверяется соответствие признакам «" + phrase + "»"

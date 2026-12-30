@@ -3,11 +3,13 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from ollama import ResponseError
+
 from tests.chroma_temp import ChromaTemporaryDirectory
 from tests.test_documents import FixedEmbedding, make_docx
 
 with patch("dotenv.load_dotenv"):
-    from document_index_manager import DocumentIndexManager
+    from document_index_manager import DocumentIndexManager, has_textual_basis
 
 
 class CandidateSearchTests(unittest.TestCase):
@@ -54,6 +56,35 @@ class CandidateSearchTests(unittest.TestCase):
     def test_terms_do_not_override_the_source_scope(self):
         result = self.search("Куда увезли коллекцию?", "присвоение, ст. 42", scope="ст. 41 УК РФ")
         self.assertEqual({r["meta"]["article"] for r in result}, {"41"})
+
+    def test_translation_and_rank_apply_only_to_retrieval(self):
+        story = "Курьер увёз старинную книгу."
+        passage = "Перевозка рукописи на выставку."
+        title = "Перемещение экспоната"
+        self.assertFalse(has_textual_basis(story, passage, title))
+        self.assertTrue(has_textual_basis(story, passage, title, terms="перевозка", hints="рукопись"))
+        self.assertTrue(has_textual_basis(story, passage, title, hints="рукопись", vector_rank=3))
+        self.assertFalse(has_textual_basis(story, passage, title, hints="рукопись", vector_rank=4))
+        self.assertFalse(has_textual_basis(story, passage, title, vector_rank=1))
+
+    def test_vector_only_hit_survives_lexical_reranking(self):
+        ids = {d["meta"]["article"]: k for k, d in self.index.all_docs.items() if d["meta"].get("article")}
+        vectors = {"ids": [[ids["42"], ids["41"]]], "distances": [[1.1, 1.2]]}
+        story = "Он увёз старинную книгу."
+        with patch.object(self.index.collection, "query", return_value=vectors) as query:
+            results = self.index.search(story, scope="УК РФ", terms="перевозка", hints="рукопись",
+                                        evidence=story, by_article=True, vector_proposals=True)
+        self.assertEqual(query.call_args.kwargs["query_texts"], ["перевозка " + story + " рукопись"])
+        self.assertEqual([(h["meta"]["article"], h["vector_rank"]) for h in results], [("41", 2), ("42", 1)])
+        self.assertIn("Перевозка рукописи", results[0]["excerpt"])
+
+    def test_transient_ollama_failure_keeps_lexical_search(self):
+        with patch.object(self.index.collection, "query", side_effect=ResponseError("GPU", 500)) as query, \
+                self.assertLogs("document_index_manager", level="WARNING"):
+            hits = self.search("Он подделал удостоверение.")
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual(hits[0]["meta"]["article"], "43")
+        self.assertNotIn("vector_rank", hits[0])
 
 
 class BundledCandidateTests(unittest.TestCase):

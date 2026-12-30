@@ -1,7 +1,9 @@
 """Восстановление фактов одного случая из реплик пользователя, в том числе после перезапуска."""
 import re
 
-from .circumstances import extract_circumstances
+from morphology import morph
+
+from .circumstances import extract_circumstances, item_question
 from .schema import HarmSeverity
 
 DAMAGE_QUESTION = "Остались ли повреждения имущества после случившегося?"
@@ -63,10 +65,67 @@ _YES_NO = {
 }
 _CONTINUATION = re.compile(
     r"^(?:а если|а что|а он|и он|еще|тогда|уточн\w*|дополн\w*|продолж\w*|по этому поводу|"
+    r"ну (?:я|так|вот)|я (?:же|уже|имею в виду|имела? в виду)|то есть|в том же|тот же|"
     r"на самом деле|оказывается|по заключению|эксперт\w*|выяснилось|поправка|ошиб\w*|"
     r"стоимост\w*|цена|сумма|ущерб|вред|по экспертизе|врач|теперь|потом|после этого|"
     r"на (?:записи|видео|камере)|по записям|по словам (?:свидетел\w*|очевидц\w*))\b", re.I,
 )
+
+
+TOPIC_RESET_PATTERNS = [
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in [
+        r"^(?:(?:ок(?:ей)?|хорошо|ладно)[\s.,!]+)?(?:давай(?:те)?\s+)?"
+        r"(?:другую|новую|другая|новая)(?:\s+(?:ситуацию|тему|историю))?(?=\s*[:,.!?—–-]|\s*$)",
+        r"\bнов(?:ая|ую)\s+ситуац(?:ия|ию|ии)\b",
+        r"\bнов(?:ая|ую)\s+тем(?:а|у|е)\b",
+        r"\b(?:нов(?:ый|ого)|друг(?:ой|ого))\s+случа(?:й|я)\b",
+        r"\b(?:новое|другое)\s+дело\b",
+        r"\bдруг(?:ая|ую)\s+ситуац(?:ия|ию|ии)\b",
+        r"\bдруг(?:ая|ую)\s+тем(?:а|у|е)\b",
+        r"\bнач(?:нем|нём|ать)\s+заново\b",
+        r"\bс\s+нуля\b",
+        r"\bочисти\s+память\b",
+        r"\bсбрось\s+память\b",
+        r"\bзабудь\s+прошл(?:ое|ую)\b",
+        r"\bне\s+связано\s+с\s+прошл",
+    ]
+]
+
+
+def extract_topic_reset_query(query: str) -> tuple[bool, str]:
+    query = query.strip()
+    for pattern in TOPIC_RESET_PATTERNS:
+        match = pattern.match(query)
+        if match:
+            rest = query[match.end():].lstrip(" \t\n\r.,:;!?—–-")
+            return True, rest
+    return False, query
+
+
+def _short_account(text):
+    """Распознаём новое действие с собственным объектом вне словаря событий."""
+    words = re.findall(r"[а-я]+", text)
+    if not 2 <= len(words) <= 8 or text.endswith("?"):
+        return False
+    analyzer = morph()
+    if not analyzer:
+        return False
+    start = 0
+    if words[:2] == ["у", "меня"] or words[0] in {"в", "на", "из"}:
+        start = 2
+    elif words[0] in {"я", "мы"} or analyzer.parse(words[0])[0].tag.POS == "NOUN":
+        start = 1
+    if start + 1 >= len(words):
+        return False
+    action = analyzer.parse(words[start])[0]
+    if not {"VERB", "past", "tran"} <= action.tag.grammemes:
+        return False
+    # Сообщения о последствиях, обращении за помощью и показаниях дополняют дело.
+    if action.normal_form in {"видеть", "увидеть", "получить", "вызвать", "дать", "написать", "подать",
+                               "вернуть", "оплатить", "найти"}:
+        return False
+    return any(p.tag.POS == "NOUN" and p.tag.case == "accs" for p in analyzer.parse(words[start + 1]))
 
 
 def standalone_story(text, *, within_turn=False):
@@ -90,7 +149,8 @@ def standalone_story(text, *, within_turn=False):
         return False
     if any(facts.get(key) for key in ("report_crime", "confinement", "person_taken", "misappropriation",
                                        "killing", "home_entry", "vehicle_use", "demand_property", "correspondence",
-                                       "threat_to_life", "spread")):
+                                       "threat_to_life", "spread", "prepayment_dispute", "safe_account_transfer",
+                                       "animal_harm")):
         return True
     actions = {e["action"] for e in facts.get("events", [])}
     if not actions.intersection({"удар", "завладение", "толчок", "захват", "требование"}) and not (
@@ -99,6 +159,13 @@ def standalone_story(text, *, within_turn=False):
             return False
     elif re.match(r"^(?:меня|у меня|вчера|в магазине|сосед\w*|незнаком\w*|какой-то|мужчин\w*|парень|девушк\w*|"
                   r"прохожий|водител\w*)\b", clean):
+        return True
+    elif not within_turn and re.match(r"^(?:я|мы)\b", clean) and not re.search(
+            r"\b(?:он|она|они|его|ее|ему|ей|их|им|него|нее|них)\b", clean):
+        return True
+    if re.match(r"^(?:он|она|они|его|ее|ему|ей|их|им)\b", clean):
+        return False
+    if not within_turn and not intro and not facts.get("transfer") and _short_account(clean):
         return True
     # Внутри рассказа длина фразы и союз сами по себе не подтверждают смену события.
     return not within_turn and length >= 8 and bool(re.search(r"[.!?]\s+|,\s+(?:а|но|и)\s+", clean))
@@ -149,14 +216,24 @@ def case_facts(query, observed, history):
     facts = {}
     events = []
     last_answer = ""
+    last_user = ""
     for message in [*history, {"role": "user", "content": query, "current": True}]:
         if message["role"] != "user":
             last_answer = message["content"]
             continue
         text = message["content"]
         details = observed if message.get("current") else extract_circumstances(text)
+        # «Другую собаку» → «Что произошло с собакой?» → «Украл».
+        # Дополнение берём только из предыдущей реплики самого человека.
+        if (last_answer and last_user and len(text.split()) <= 3
+                and last_answer == item_question(last_user)):
+            details = extract_circumstances(text.rstrip(" .!") + " " + last_user)
+        last_user = text
         updates = {**_short_reply(text, last_answer), **details}
         last_answer = ""
+        # У «со двора угнали» объект может быть только в предыдущей реплике.
+        if updates.get("driven_away") and facts.get("vehicle_mentioned"):
+            updates["vehicle_use"] = True
         if "object_value" in updates and facts.get("damage") and not (
                 facts.get("missing_property") or any(e["action"] == "завладение" for e in events)):
             updates["damage_value"] = updates.pop("object_value")

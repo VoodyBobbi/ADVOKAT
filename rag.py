@@ -7,7 +7,7 @@ from case_analysis import answer_criteria, assess_case, eligible_candidate, size
 from config import MODEL_NAME, MAX_MEMORY_MESSAGES, MEMORY_RESTORE_LIMIT
 from context_budget import ANSWER_TOKENS, TERMS_TOKENS, DOCUMENT_RULE, ContextOverflow
 from fact_extractor.circumstances import extract_circumstances
-from fact_extractor.dialog import case_facts, standalone_story
+from fact_extractor.dialog import case_facts, extract_topic_reset_query, standalone_story
 from legal_documents import locations, normalize
 from legal_provisions import articles, conditions
 from legal_search import codes, is_criminal_code, matches_norm, references, source_filter
@@ -81,6 +81,16 @@ def _quoted_point(sources, requested):
     return None
 
 
+def _case_history(history, query):
+    if not history or not standalone_story(query):
+        return history
+    # Повтор рассказа после уточняющего вопроса не должен сбрасывать сам вопрос.
+    current = normalize(query).rstrip(".!?")
+    if any(m["role"] == "user" and normalize(m["content"]).rstrip(".!?") == current for m in history):
+        return history
+    return []
+
+
 class RAGAssistant:
     def __init__(self, index_manager, context, db_logger=None, model_name=None, version=""):
         self.index_manager = index_manager
@@ -96,6 +106,13 @@ class RAGAssistant:
             if self.db_logger:
                 rows = self.db_logger.get_history(user_id, limit=MEMORY_RESTORE_LIMIT, version=self.version)
                 for query, answer, _ in reversed(rows):
+                    # Старые версии сохраняли команды смены темы как обычные вопросы.
+                    reset, query = extract_topic_reset_query(query)
+                    if reset:
+                        history.clear()
+                        if not query:
+                            continue
+                    history = _case_history(history, query)
                     history.append({"role": "user", "content": query})
                     if answer:
                         history.append({"role": "assistant", "content": answer})
@@ -103,20 +120,14 @@ class RAGAssistant:
         return self.memory[user_id]
 
     def remember(self, user_id, query, verified_answer=None):
-        history = self.get_memory(user_id)
+        history = self.history_for(user_id, query)
         history.append({"role": "user", "content": query})
         if verified_answer:
             history.append({"role": "assistant", "content": verified_answer})
         self.memory[user_id] = history[-MAX_MEMORY_MESSAGES:]
 
     def history_for(self, user_id, query):
-        if standalone_story(query):
-            return []
-        history = self.get_memory(user_id)
-        for i in range(len(history) - 1, -1, -1):
-            if history[i]["role"] == "user" and standalone_story(history[i]["content"]):
-                return history[i:]
-        return history
+        return _case_history(self.get_memory(user_id), query)
 
     def clear_memory(self, user_id):
         self.memory[user_id] = []

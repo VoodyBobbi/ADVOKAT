@@ -18,10 +18,18 @@ from legal_provisions import Assessment, articles
 from legal_search import references
 
 
+def _possible_deception(facts):
+    # Подозрительный перевод — повод проверить способ получения денег.
+    # Прямое уточнение об отсутствии обмана исключает эту гипотезу.
+    return facts.get("deception", facts.get("prepayment_dispute") or facts.get("safe_account_transfer"))
+
+
 def eligible_candidate(doc, facts, story=""):
     """Поисковое сходство и подсказки моделей не подтверждают особые признаки."""
     law = normalize(doc["meta"]["heading"].splitlines()[-1] + " " + doc.get("excerpt", ""))
     if doc["meta"].get("repealed") or "утратила силу" in law:
+        return False
+    if facts.get("animal_harm") and ("вреда здоровью" in law or "изнасилование" in law):
         return False
     if "заведомо ложное сообщение об акте терроризма" in law:
         return bool(facts.get("reported_danger"))
@@ -30,7 +38,9 @@ def eligible_candidate(doc, facts, story=""):
     if "неприкосновенности частной жизни" in law and facts.get("private_secret") is False:
         return False
     if "завладение автомобилем" in law and "без цели хищения" in law:
-        return facts.get("temporary_use") is not False
+        if facts.get("theft_reported") and not (facts.get("temporary_use") or facts.get("driven_away")):
+            return False
+        return facts.get("temporary_use") is not False and bool(facts.get("vehicle_use") or facts.get("vehicle_mentioned"))
     if "присвоение или растрата" in law and facts.get("entrusted") is False:
         return False
     if "проникновение в жилище" in law and "против воли" in law:
@@ -44,7 +54,7 @@ def eligible_candidate(doc, facts, story=""):
     if "причинение смерти" in law and facts.get("threats") and not facts.get("death"):
         return False
     if "мошенничество" in law and "обмана" in law:
-        return bool(facts.get("deception") and facts.get("transfer") is not False)
+        return bool(_possible_deception(facts) and facts.get("transfer") is not False)
     if "причинение" in law and "вреда здоровью" in law:
         # Поиск по общей части фразы «вред здоровью» возвращает и привилегированные
         # составы. Сопоставляем именно диспозицию части, включая альтернативы.
@@ -231,7 +241,7 @@ def _theft(result, book, facts, actions):
             result.claims[0]["text"] = "Кража. " + result.claims[0]["text"]
     if not result.claims:
         if missing:
-            text = "Возможна кража. Выявлена недостача, тайное изъятие пока не подтверждено"
+            text = "Возможна кража. Известно о пропаже имущества, тайное изъятие пока не подтверждено"
         elif not secret:
             text = "Кража, если чужое имущество забрали тайно"
         else:
@@ -279,7 +289,7 @@ def _property_loss(result, book, facts, actions):
                     result.ask(1, ENTRUSTED_QUESTION)
         return
     if facts.get("vehicle_use") and facts.get("temporary_use") is not False and (
-        facts.get("temporary_use") or facts.get("against_will")
+        facts.get("temporary_use") or facts.get("against_will") or facts.get("driven_away")
     ):
         article = _by_definition(book, "завладение автомобилем", "без цели хищения")
         if article:
@@ -298,13 +308,20 @@ def _property_loss(result, book, facts, actions):
         facts.get("visibility") == Visibility.NOT_SEEN or facts.get("concealment")
         or facts.get("pickpocket_from_person")
     )
-    if facts.get("deception") and (facts.get("transfer") or "transfer" not in facts and not took_secretly):
+    if _possible_deception(facts) and (facts.get("transfer") or "transfer" not in facts and not took_secretly):
         fraud = _by_definition(book, "хищение чужого имущества", "обмана", "злоупотребления доверием")
         if fraud:
-            result.add(fraud.lead, "Мошенничество, если имущество или право на него получили путём обмана "
-                       "или злоупотребления доверием", article_only=not facts.get("transfer"))
-            if facts.get("transfer") is None:
-                result.ask(2, TRANSFER_QUESTION)
+            if "deception" not in facts:
+                result.add(fraud.lead, "Возможно мошенничество, если деньги получили путём обмана "
+                           "или злоупотребления доверием", article_only=True)
+                question = ("Что удалось выяснить в банке о получателе перевода?" if facts.get("safe_account_transfer")
+                            else "Что вам сообщили о товаре или услуге до перевода денег?")
+                result.ask(2, question, fraud.lead)
+            else:
+                result.add(fraud.lead, "Мошенничество, если имущество или право на него получили путём обмана "
+                           "или злоупотребления доверием", article_only=not facts.get("transfer"))
+                if facts.get("transfer") is None:
+                    result.ask(2, TRANSFER_QUESTION)
         return
     if ("завладение" in actions or facts.get("missing_property") or facts.get("pickpocket_from_person")):
         if ("завладение" in actions and (facts.get("force_used") or facts.get("threats")
@@ -618,7 +635,7 @@ def assess_case(docs, query, facts, *, asked=(), book=None):
         _entry(result, book, facts)
     if facts.get("threat_to_life") and not facts.get("demand_property") and not actions & {"требование", "завладение"}:
         _threat(result, book, facts)
-    if facts.get("force_used") and not facts.get("death") and "завладение" not in actions and (
+    if facts.get("force_used") and not facts.get("death") and not facts.get("animal_harm") and "завладение" not in actions and (
         "удар" in actions or "травма" in actions or "перелом" in actions
         or facts.get("victim_harm_severity") or facts.get("official_target")
     ):

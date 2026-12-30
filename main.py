@@ -11,12 +11,12 @@ from rag import CASE_PROMPT, QUALIFY_PROMPT, RAGAssistant, SEARCH_EXPANSION_PROM
 from service import QueryService
 from validator import CHECK_CASE, CHECK_SYSTEM, INDEPENDENT_CHECK, Validator
 from fact_extractor.semantics import SCENE_PROMPT
-from qualification import COMPARE, EXAMINE
+from qualification import ALIGN, COMPARE, EXAMINE
 
 logger = logging.getLogger(__name__)
 
 # При изменении правил прежняя квалификация не должна возвращаться из кэша и журнала.
-QUALIFICATION_VERSION = "4"
+QUALIFICATION_VERSION = "6"
 
 
 def initialize_system() -> QueryService:
@@ -33,7 +33,7 @@ def initialize_system() -> QueryService:
         return hashlib.sha256(":".join((
             corpus_version, QUALIFICATION_VERSION, MODEL_NAME, digest, SYSTEM_PROMPT, SEARCH_EXPANSION_PROMPT,
             CASE_PROMPT, QUALIFY_PROMPT,
-            CHECK_CASE, CHECK_SYSTEM, SCENE_PROMPT, COMPARE, EXAMINE, INDEPENDENT_CHECK,
+            CHECK_CASE, CHECK_SYSTEM, SCENE_PROMPT, COMPARE, EXAMINE, ALIGN, INDEPENDENT_CHECK,
         )).encode()).hexdigest()
 
     version = version_for(index.corpus_version)

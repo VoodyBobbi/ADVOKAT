@@ -11,6 +11,7 @@ from uuid import uuid4
 import chromadb
 from chromadb.config import Settings
 from chromadb.utils.embedding_functions import OllamaEmbeddingFunction
+from ollama import ResponseError
 from rank_bm25 import BM25Plus
 
 from config import (CHROMA_PATH, DOCS_PATH, OLLAMA_EMBED_URL, EMBEDDING_MODEL,
@@ -22,8 +23,9 @@ from legal_search import is_commentary, is_criminal_code, select_ids
 from morphology import lemma as _lemma
 
 logger = logging.getLogger(__name__)
-INDEX_SCHEMA = 7
+INDEX_SCHEMA = 8
 MIN_COMBINED_SCORE = 0.25
+VECTOR_ARTICLE_LIMIT = 3
 
 
 def _digest(data):
@@ -55,6 +57,7 @@ _LEGAL_TERMS = {
     "похитить": "похищение", "украсть": "хищение", "присвоить": "присвоение",
     "подделать": "подделка", "изготовить": "изготовление", "скрыть": "сокрытие",
     "передать": "передача", "получить": "получение", "продать": "сбыт",
+    "продажа": "сбыт", "наркотик": "наркотическое средство", "изнасиловать": "изнасилование",
     "срубить": "рубка", "вырубить": "рубка", "лес": "лесной", "незаконно": "незаконный",
     "загрязнить": "загрязнение", "уничтожить": "уничтожение",
     "принудить": "принуждение", "разгласить": "разглашение", "разместить": "распространение",
@@ -81,7 +84,7 @@ def _search_words(words):
     return {term for word in words if word in _LEGAL_TERMS for term in _action_tokens(_LEGAL_TERMS[word])}
 
 
-def has_textual_basis(story, passage, title):
+def has_textual_basis(story, passage, title, *, terms="", hints="", vector_rank=None):
     """Отсекаем совпадения только по должности, предмету или части устойчивого оборота.
 
     У одного слова пользователя может быть многословное раскрытие. Такое раскрытие
@@ -89,7 +92,9 @@ def has_textual_basis(story, passage, title):
     """
     words = _action_tokens(passage)
     tokens = set(words) - _GENERAL
-    source = set(_action_tokens(story)) - _GENERAL
+    # Расширения передаёт только поиск. Проверка доказательств вызывает функцию
+    # без них и без ранга, с одной исходной репликой человека.
+    source = set(_action_tokens(" ".join((story, terms, hints)))) - _GENERAL
     # Не используем явно отрицаемое сказуемое как совпадение с положительным действием.
     # «Не платит» при этом сохраняет связь с «неуплатой».
     for raw in re.findall(r"\bне\s+([а-я]+)", normalize(story)):
@@ -113,6 +118,8 @@ def has_textual_basis(story, passage, title):
             action |= word.endswith(("ть", "ться"))
     # Название роли и её производное, например «суд» и «судебный», — одно основание.
     independent = {w[:3] if len(w) >= 3 else w for w in anchors}
+    if vector_rank and vector_rank <= VECTOR_ARTICLE_LIMIT:
+        return bool(anchors)
     return len(independent) >= 2 and (phrase or action or len(anchors & core) >= 2
                                       or bool(words and words[0] in anchors))
 
@@ -201,6 +208,9 @@ class DocumentIndexManager:
         self.require_uk = require_uk
         self.docs_path = Path(docs_path or DOCS_PATH)
         path = Path(chroma_path or CHROMA_PATH)
+        # Chroma фиксирует размерность при первой записи. Смена ID внутри старой
+        # коллекции не позволяет перейти на векторы другой размерности.
+        collection_name = f"{collection_name}_{_digest(EMBEDDING_MODEL.encode())[:12]}"
         self.manifest = path / f"{collection_name}.index.json"
         self.client = chromadb.PersistentClient(path=str(path), settings=Settings(anonymized_telemetry=False))
         self.embedding_fn = embedding_fn or OllamaEmbeddingFunction(
@@ -403,7 +413,21 @@ class DocumentIndexManager:
         self._snapshot = snapshot
         logger.info("Выбрано актов: %d, фрагментов: %d", len(selected), len(docs))
 
-    def search(self, query, *, scope=None, terms="", by_article=False, evidence=None):
+    def _query_vectors(self, text, limit, **restriction):
+        # Ollama может выгрузить эмбеддер при переключении между моделями.
+        for attempt in range(2):
+            try:
+                return self.collection.query(query_texts=[text], n_results=limit, **restriction)
+            except ResponseError as exc:
+                if exc.status_code < 500:
+                    raise
+                if attempt == 0:
+                    logger.warning("Ollama не построила вектор запроса (HTTP %s), повторяю поиск", exc.status_code)
+        logger.warning("Векторный поиск недоступен, использую BM25 и текст документа")
+        return {"ids": [[]], "distances": [[]]}
+
+    def search(self, query, *, scope=None, terms="", by_article=False, evidence=None,
+               hints="", vector_proposals=False):
         """Ограничения источника и нормы извлекаются только из слов пользователя."""
         allowed, exact = select_ids(self.all_docs, scope if scope is not None else query)
         if by_article and not exact:
@@ -415,8 +439,9 @@ class DocumentIndexManager:
             return []
         limit = min(HYBRID_SEARCH_VECTOR_TOP_K, len(allowed))
         restriction = {"ids": list(allowed)} if len(allowed) < len(self.all_docs) else {}
+        query = (query + " " + hints).strip()
         vector_query = " ".join(filter(None, (terms, query)))
-        vectors = self.collection.query(query_texts=[vector_query], n_results=limit, **restriction)
+        vectors = self._query_vectors(vector_query, limit, **restriction)
         if vectors["distances"] is None:
             raise RuntimeError("Векторный поиск не вернул оценки близости.")
         # У близких векторов часто почти одинаковые расстояния. Даже лучший из них
@@ -442,13 +467,29 @@ class DocumentIndexManager:
                 scores[key] = scores.get(key, 0) + weight * float(value / candidates[0][1])
 
         excerpts = {}
+        vector_ranks = {}
+        reserve = set()
         if by_article and not exact:
+            if self.has_uk and evidence is not None:
+                # Ранг Chroma до BM25. Несколько фрагментов одной статьи занимают одно место.
+                for key in vectors["ids"][0]:
+                    if key in allowed:
+                        meta = self.all_docs[key]["meta"]
+                        vector_ranks.setdefault(meta["heading"], len(vector_ranks) + 1)
+            reserve = {heading for heading, rank in vector_ranks.items()
+                       if vector_proposals and rank <= VECTOR_ARTICLE_LIMIT}
             scores, excerpts = self._article_scores(scores, allowed, terms, evidence or query,
-                                                     check_evidence=evidence is not None)
+                                                     check_evidence=evidence is not None,
+                                                     hints=hints, reserve=reserve)
         if exact:
             for key in allowed:
                 scores[key] = scores.get(key, 0) + 1
         ranked = sorted(scores, key=lambda k: (-scores[k], self.all_docs[k]["meta"]["ordinal"], k))
+        if reserve and len(ranked) > RERANK_TOP_K:
+            # Оставляем место лучшим векторным гипотезам даже при сильной лексической выдаче.
+            reserved = [k for k in ranked if self.all_docs[k]["meta"]["heading"] in reserve]
+            selected = set(list(dict.fromkeys(reserved + ranked))[:RERANK_TOP_K])
+            ranked = [k for k in ranked if k in selected]
         results = []
         for key in ranked[:RERANK_TOP_K]:
             if scores[key] < MIN_COMBINED_SCORE:
@@ -457,10 +498,12 @@ class DocumentIndexManager:
             result = {"id": key, **doc, "source": doc["meta"]["source"], "score": scores[key]}
             if key in excerpts:
                 result["excerpt"] = excerpts[key]
+            if rank := vector_ranks.get(doc["meta"].get("heading")):
+                result["vector_rank"] = rank
             results.append(result)
         return results
 
-    def _article_scores(self, scores, allowed, terms, query, *, check_evidence):
+    def _article_scores(self, scores, allowed, terms, query, *, check_evidence, hints, reserve):
         # Одна статья может занимать несколько мест в выдаче. Сохраняем лучшее совпадение.
         grouped = {}
         best = {}
@@ -474,7 +517,7 @@ class DocumentIndexManager:
         # Первые поисковые термины описывают основное действие, следующие — детали.
         sequences = [_action_tokens(s) for s in re.split(r"[,;:\n(]", terms) if s.strip()]
         if self.has_uk and check_evidence:
-            return self._case_candidates(grouped, allowed, query, sequences)
+            return self._case_candidates(grouped, allowed, query, sequences, hints, reserve)
         phrases = [set(words) for words in sequences if words]
         action = sequences[0] if sequences else []
         original = set(_tokens(query))
@@ -521,12 +564,14 @@ class DocumentIndexManager:
                 excerpts[key] = excerpt
         return grouped, excerpts
 
-    def _case_candidates(self, grouped, allowed, evidence, sequences):
+    def _case_candidates(self, grouped, allowed, evidence, sequences, hints, reserve):
         """По одной самостоятельной диспозиции на статью. Расширение даёт кандидатов, не факты."""
         original = set(_action_tokens(evidence))
         vocabulary = (original | _search_words(original)) - _GENERAL
         actions = _search_words(t for t in original if t.endswith(("ть", "ться"))) - _GENERAL
         phrases = [set(seq) - _GENERAL for seq in sequences if seq]
+        translated = set(_action_tokens(hints)).union(*phrases) - _GENERAL
+        translated.update(_search_words(translated))
         # Устойчивое сочетание, полученное из одного разговорного слова, значимее
         # отдельных совпадений по профессии или времени.
         phrases.extend(set(_action_tokens(_LEGAL_TERMS[t])) for t in original
@@ -540,6 +585,7 @@ class DocumentIndexManager:
             title = set(_action_tokens(SECTION.sub("", heading.rsplit("\n", 1)[-1]))) - _GENERAL
             title_hits = vocabulary & title
             named = bool(title) and (title <= vocabulary or title in phrases)
+            vector = heading in reserve
             best = None
             for target, passage in self._dispositions[start]:
                 tokens = [w for w in _action_tokens(passage) if w not in _GENERAL]
@@ -549,9 +595,12 @@ class DocumentIndexManager:
                 # Для свободного перефразирования важна фраза целиком. Одного слова
                 # расширителя достаточно только для точного названия статьи.
                 phrase = max((len(p) for p in phrases if p <= words), default=0)
-                if not (direct or named or phrase >= 2 or len(title_hits) >= 2):
+                translated_hits = translated & words
+                if not (direct or named or phrase >= 2 or len(title_hits) >= 2
+                        or len(translated_hits) >= 2 or vector):
                     continue
                 weight = sum(min(1.0, self.bm25_index.idf.get(w, 0) / 5) for w in hits)
+                weight += min(0.9, 0.3 * len(translated_hits - hits))
                 weight += 0.65 * bool(hits.intersection(tokens[:2])) + 1.0 * bool(hits & actions)
                 weight += min(1.8, 0.7 * len(title_hits)) + 1.3 * named
                 if phrase >= 2:
@@ -562,7 +611,10 @@ class DocumentIndexManager:
                 weight, target, passage, hits = best
                 if hits & actions:
                     matched_objects.update(hits - actions)
-                candidates.append((target, passage, weight + grouped.get(start, 0), hits, named))
+                score = weight + grouped.get(start, 0)
+                if vector:
+                    score = max(score, MIN_COMBINED_SCORE)
+                candidates.append((target, passage, score, hits, named))
 
         scores, excerpts = {}, {}
         for target, passage, score, hits, named in candidates:

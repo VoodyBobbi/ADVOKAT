@@ -5,7 +5,7 @@ import re
 
 from case_analysis import assess_case, eligible_candidate, size_condition, specific_provision
 from case_evidence import label
-from document_index_manager import has_textual_basis
+from document_index_manager import VECTOR_ARTICLE_LIMIT, has_textual_basis
 from fact_extractor.circumstances import extract_circumstances, statements
 from fact_extractor.dialog import case_facts
 from legal_documents import normalize
@@ -25,6 +25,7 @@ class Candidate:
     article_only: bool = False
     excluded: bool = False
     proposal: bool = False
+    semantic_only: bool = False
 
     def sources(self):
         return [p for p in (self.base, self.provision) if p is not None]
@@ -113,18 +114,27 @@ def candidates(index, book, episode, asked, hints):
     result = _proposals(index.all_docs, lookup, facts, asked)
     asserted = statements(normalize(episode.text))
     terms = ", ".join(filter(None, (episode.terms, episode.act, episode.target, episode.actor)))
-    hits = index.search((episode.text + " " + hints).strip(), scope="УК РФ", terms=terms,
-                        by_article=True, evidence=episode.text)
+    hits = index.search(episode.text, scope="УК РФ", terms=terms, hints=hints,
+                        by_article=True, evidence=episode.text, vector_proposals=True)
     for hit in hits:
         article = lookup.get(hit["meta"]["article"])
         if not article or not eligible_candidate(hit, facts, asserted):
             continue
-        if not has_textual_basis(asserted, hit.get("excerpt", ""), article.title):
-            continue
-        item = _retrieved(article, hit.get("excerpt", ""), facts)
+        passage = hit.get("excerpt", "")
+        item = _retrieved(article, passage, facts)
         if not item or any(c.article is article and (c.provision is item.provision or c.base is item.provision
                                                     or c.excluded or c.article_only) for c in result):
             continue
+        if not has_textual_basis(asserted, passage, article.title):
+            if not asserted or item.excluded:
+                continue
+            rank = hit.get("vector_rank")
+            item.semantic_only = True
+            if not has_textual_basis(asserted, passage, article.title, terms=episode.terms,
+                                     hints=hints, vector_rank=rank):
+                if not rank or rank > VECTOR_ARTICLE_LIMIT:
+                    continue
+                item.proposal = True
         result.append(item)
     return result
 

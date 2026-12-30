@@ -31,13 +31,31 @@ _OFFICIAL = (r"представител\w* власти|сотрудник\w* (?
 _OFFICIAL_OBJECT = (r"представител(?:я|ей) власти|сотрудник(?:а|ов) (?:полиции|дпс|гибдд)|"
                     r"полицейск(?:ого|ую|их)|инспектор(?:а|ов) (?:дпс|гибдд)|пристав(?:а|ов)")
 _IMPACT = r"(?:ударил[аи]?|избил[аи]?|побил[аи]?|бил[аи]?|нанес(?:л[аи])? (?:мне |ему |ей )?удар\w*)"
+_LIFE_VERB = r"(?:убь(?:ю|ем|ет|ют)|зареж(?:у|ем|ет|ут)|застрел(?:ю|им|ит|ят))"
+_THREAT_TARGET = r"(?:меня|тебя|его|ее|вас|нас|их|ребенка|детей|сына|дочь|мать|жену|мужа)"
+_REPORTED_THREAT = re.compile(
+    r'(?<!\bне )\b(?:орал[аи]?|(?:за|про)?кричал[аи]?|крикнул[аи]?|сказал[аи]?|написал[аи]?)'
+    r'(?: (?:мне|ему|ей|нам|им))?[,:\s]+(?:что )?[«"]?(?:(?:я|он|она|они|мы) )?'
+    rf'(?:{_THREAT_TARGET} {_LIFE_VERB}|{_LIFE_VERB} {_THREAT_TARGET})\b'
+)
+_THREAT = re.compile(r"(?<!\bне )\b(?:угрож(?:ал[аи]?|ает|ают|ая)|пригрозил[аи]?|а то (?:хуже будет|будет хуже))\b")
+_LIFE_THREAT = re.compile(
+    rf"(?<!\bне )\b(?:{_LIFE_VERB}|убить|убийством|лишить жизни|тяжк\w* вред\w*|зарезать|застрелить)\b"
+)
 # Положительные признаки предметов для поиска. Неодушевлённость сама по себе
 # недостаточна — абстрактное понятие тоже может быть грамматическим подлежащим.
-_ITEMS = set("""
+_ANIMALS = set("""
+    животное питомец собака пес щенок кошка кот котенок конь лошадь кобыла жеребенок
+    корова теленок бык коза овца баран свинья поросенок кролик курица попугай
+""".split())
+_VEHICLE = r"(?:машин[ауые]|автомобил[ьяюеи]|мотоцикл(?:а|ы|е)?|авто|грузовик(?:а|и|е)?)"
+_DRIVEN_AWAY = re.compile(r"(?<!\bне )\b(?:угнал[аи]?|угнан[аоы]?)\b")
+_VIOLENT_ACT = re.compile(rf"(?<!\bне )\b(?:{_IMPACT}|изнасилова?л[аи]?|покалечил[аи]?|мучил[аи]?)\b")
+_ITEMS = _ANIMALS | set("""
     имущество вещь товар продукт средство наличность деньга выручка сбережение купюра банкнота рубль монета
     телефон смартфон ноутбук планшет техника компьютер фотоаппарат инструмент оборудование аппарат велосипед
     автомобиль авто машина мотоцикл самокат чемодан кошелек сумка сумочка рюкзак пакет портфель ключ
-    документ паспорт карта одежда куртка шуба часы украшение драгоценность кольцо цепочка серьга браслет
+    документ паспорт карта одежда куртка шуба шапка пальто обувь часы украшение драгоценность кольцо цепочка серьга браслет
     коробка упаковка бутылка посылка груз запас материал деталь изделие ценность кошель барсетка
 """.split())
 # Одушевлённая форма существительного не означает, что речь идёт о человеке.
@@ -47,15 +65,39 @@ _PEOPLE = set("""
     коллега начальник рабочий предприниматель водитель врач пациент прохожий школьник школьница очевидец
     студент студентка младенец гражданин гражданка полицейский сосед соседка подруга друг бабушка дедушка
 """.split())
-_ABSENCE = re.compile(r"(?<!\bне )\b(?:пропал[аои]?|исчез(?:ла|ло|ли)?|не хватает|"
+_ABSENCE = re.compile(r"(?<!\bне )\b(?:пропал[аои]?|исчез(?:ла|ло|ли)?|не хватает|не оказалось|не нашлось|"
                       r"недосчитал\w*|пропаж[ауи]|недостач[ауи])\b")
+_ABSENT_PAIR = re.compile(
+    r"(?:^|[,;:.!?\-—–]\s*|\b(?:а там|смотрю|гляжу|обернул(?:ся|ась)|поворачиваюсь) )"
+    r"ни (?:\w+ ){0,3}\w+,? ни \w+"
+)
+_NI = re.compile(r"\bни\b")
 _TAKING = re.compile(
     r"(?<!\bне )\b(?:отобрал[аи]?|выхватил[аи]?|сдернул[аи]?|сорвал[аи]?|забрал[аи]?|"
     r"украл[аи]?|похитил[аи]?|стащил[аи]?|украден[аоы]?|похищен[аоы]?|"
     r"вытащил[аи]?|унес(?:ла|ли)?|вынес(?:ла|ли)?|утащил[аи]?|"
+    r"взял[аи]?(?= (?:\w+ ){1,4}и (?:утащил[аи]?|унес(?:ла|ли)?) (?:его|ее|их)\b)|"
     r"(?:тайно|незаметно|открыто) взял[аи]?|"
     r"(?:спрятал[аи]?|положил[аи]?)[^.!?]{0,80}(?:без оплаты|не заплатив|мимо кассы))\b"
 )
+
+
+def item_question(text):
+    """Если назван только предмет, уточняем само событие без догадок о нём."""
+    words = text.lower().strip(" .!?").split()
+    if not 1 <= len(words) <= 3:
+        return ""
+    analyzer = morph()
+    if not analyzer or any(analyzer.parse(w)[0].tag.POS != "ADJF" for w in words[:-1]):
+        return ""
+    noun = analyzer.parse(words[-1])[0]
+    if noun.normal_form.replace("ё", "е") not in _ITEMS:
+        return ""
+    form = noun.inflect({"ablt"})
+    if not form:
+        return ""
+    prep = "со" if re.match(r"[сзшж][бвгджзклмнпрстфхцчшщ]", form.word) else "с"
+    return f"Что произошло {prep} {form.word}?"
 
 
 def _argument(text, match, case):
@@ -113,11 +155,20 @@ def _argument(text, match, case):
 
 def _missing_property(text):
     for match in _ABSENCE.finditer(text):
+        if re.search(r"\bне (?:обнаружил[аи]?|заметил[аи]?|выявил[аи]?) $", text[:match.start()]):
+            continue
         if re.match(r"[^,;:.!?]{0,80}\bне (?:было|обнаружено|подтвердил\w*|выявлено)\b", text[match.end():]):
             continue
         case = "nomn" if match[0].startswith(("пропал", "исчез")) else "gent"
         if _argument(text, match, case) in _ITEMS:
             return True
+    # Пропущенное сказуемое «нет». Исключаем «не брал ни ... ни ...» и обратный порядок.
+    for pair in _ABSENT_PAIR.finditer(text):
+        if re.match(r"[^,;:.!?]{0,50}\bне (?!было|оказалось|нашлось)", text[pair.end():]):
+            continue
+        for marker in _NI.finditer(text, pair.start(), pair.end()):
+            if _argument(text, marker, "gent") in _ITEMS:
+                return True
     return False
 
 
@@ -224,9 +275,46 @@ def _harm(text, facts):
         facts["violence_danger"] = level.value
 
 
+def _transfer(text, facts):
+    # Отказ продавца отдать товар не опровергает перевод покупателя.
+    payment = re.search(
+        r"(?<!\bне )\b(?:перевел[аи]?|перевели|перечислил[аи]?|"
+        r"(?:отправил[аи]?|скинул[аи]?|внес(?:ла|ли)?|заплатил[аи]?) "
+        r"(?:(?:ему|ей|продавцу) )?(?:деньги|предоплату|аванс|задаток|\d+))\b", text,
+    )
+    if re.search(r"\b(?:не (?:переводил|перевел|перечислил|перечислял|платил)[аи]?|не перевели|"
+                 r"без (?:моего )?согласия|без передачи)\b", text):
+        facts["transfer"] = False
+    elif payment:
+        facts["transfer"] = True
+        if (re.search(r"\b(?:служб\w* безопасности|сотрудник\w*|работник\w*) банка\b", text[:payment.start()])
+                and re.search(r'\bна [«"]?(?:безопасный|защищенный|резервный) счет\b',
+                              text[payment.end():payment.end() + 90])):
+            facts["safe_account_transfer"] = True
+        if re.search(r"\b(?:предоплат[ауые]|аванс(?:а|ом)?|задат(?:ок|ка))\b", text) and re.search(
+                r"(?<!\bне )\b(?:заблокировал[аи]? (?:меня|мой номер)|меня заблокировал[аи]?|"
+                r"(?:кинул[аи]?|добавил[аи]?|занес(?:ла|ли)?) (?:меня )?в (?:чс|черный список)|"
+                r"в (?:чс|черный список) (?:кинул[аи]?|добавил[аи]?)|"
+                r"(?:продавец|исполнитель|он|она) (?:пропал[а]?|исчез(?:ла)?|перестал[а]? отвечать)|"
+                r"(?:товар|заказ) (?:так и )?не (?:отправил[аи]?|пришел|получил[аи]?))\b",
+                text[payment.end():]):
+            facts["prepayment_dispute"] = True
+    elif re.search(r"\b(?:не (?:отдавал|передавал|передал|отдал)[аи]?|никто ничего не передал|сам забрал)\b", text):
+        facts["transfer"] = False
+    elif re.search(r"(?<!\bне )\b(?:передал[аи]?|отдал[аи]?|не (?:возражал|препятствовал)[аи]? "
+                   r"(?:против )?изъятия)\b", text):
+        facts["transfer"] = True
+
+
 def _property(text, facts):
     if _missing_property(text):
         facts["missing_property"] = True
+    if re.search(rf"\b{_VEHICLE}\b", text):
+        facts["vehicle_mentioned"] = True
+    if _DRIVEN_AWAY.search(text):
+        facts["driven_away"] = True
+        if facts.get("vehicle_mentioned"):
+            facts["vehicle_use"] = True
     if re.search(r"\b(?:пока|когда|как только|стоило)\b[^.!?]{0,50}\b(?:отвернул\w*|отвлек\w*|отош\w*)\b|"
                  r"\b(?:спрятал[аи]?|пронес\w* мимо кассы|вынес\w* без оплаты|без оплаты|не заплатив)\b", text):
         facts["concealment"] = True
@@ -254,14 +342,9 @@ def _property(text, facts):
         facts["deception"] = False
     elif re.search(r"\b(?:обманул[аи]?|выманил[аи]?|путем обмана|обманом|из-за обмана|злоупотреб\w* доверием|"
                    r"ввел[аи]? (?:\w+ )?в заблуждение|под ложным предлогом|поверил[аи]? (?:обману|лжи)|"
-                   r"выдал[аи]? себя за|представил(?:ся|ась|ись) (?:сотрудником|работником))\b", text):
+                   r"выдал[аи]? себя за)\b", text):
         facts["deception"] = True
-    if re.search(r"\b(?:не (?:отдавал|передавал|передал|переводил|отдал)[аи]?|без (?:моего )?согласия|"
-                 r"без передачи|никто ничего не передал|сам забрал)\b", text):
-        facts["transfer"] = False
-    elif re.search(r"(?<!\bне )\b(?:передал[аи]?|отдал[аи]?|перевел[аи]?|перевели|перечислил[аи]?|"
-                   r"отправил[аи]? деньги|не (?:возражал|препятствовал)[аи]? (?:против )?изъятия)\b", text):
-        facts["transfer"] = True
+    _transfer(text, facts)
     found = any(_argument(text, m, "nomn") in _ITEMS for m in re.finditer(
         r"(?<!\bне )\bнаш(?:лись|лась|лось|елся)\b", text
     ))
@@ -332,7 +415,7 @@ def _elements(statement, facts):
         ("entrusted", r"вверил[аи]?|вверенн\w*|передал[аи]? на хранение"),
         ("temporary_use", r"(?:чтобы |просто |решил[аи]? )?покататься|без цели хищения|только на время"),
         ("against_will", r"против (?:моей |его |ее |их )?воли|без (?:спроса|(?:моего |его |ее )?(?:разрешения|согласия))"),
-        ("vehicle_use", r"(?:угнал[аи]?|забрал[аи]?|взял[аи]?|завладел[аи]?)\b[^.!?]{0,40}\b(?:машин\w*|автомобил\w*|мотоцикл\w*|авто)"),
+        ("vehicle_use", rf"(?:забрал[аи]?|взял[аи]?|завладел[аи]?)\b[^.!?]{{0,40}}\b{_VEHICLE}"),
         ("demand_property", r"(?:потребовал[аи]?|требу[ею]т|вымога[ею]т)\b[^.!?]{0,45}\b(?:ден\w*|руб\w*|имуществ\w*|перевод\w*|тысяч\w*)"),
         ("violence_threat", r"угрожа\w* (?:уби\w*|физическ\w* расправ\w*|удар\w*|насили\w*|избить)|угроз\w* (?:применения )?насилия"),
         ("threat_content", r"угрожа\w* (?:разби\w*|уничтожи\w*|разгласи\w*|опубликова\w*|распространи\w*|поджечь)"),
@@ -373,6 +456,9 @@ def extract_circumstances(text: str) -> dict:
     _damage(text, facts)
     _special_status(text, facts)
     _elements(text, facts)
+    if match := _VIOLENT_ACT.search(text):
+        if _argument(text, match, "accs") in _ANIMALS and not re.search(r"\bи\b", text[match.end():]):
+            facts["animal_harm"] = True
     if re.search(r"(?<!\bне )\b(?:погиб(?:ла|ли)?|умер(?:ла|ли)?|скончал(?:ся|ась|ись)|убил[аи]?)\b", text):
         facts["death"] = True
     if price := extract_price(text):
@@ -427,6 +513,13 @@ def extract_circumstances(text: str) -> dict:
             continue
         if argument == "паспорт":
             facts["personal_document"] = True
+        if argument in _ANIMALS and not match[0].startswith(("укра", "похит", "похищ")):
+            clause = re.split(r"[,;:.!?]", text[match.start():], maxsplit=1)[0]
+            if re.search(r"\b(?:сво[йеюяи]\w*|из воды|из огня|из приюта|из клиники|к ветеринару)\b", clause):
+                continue
+            if not (match[0].startswith(("взял", "отобрал", "стащ", "утащ")) or re.search(
+                    r"\b(?:у (?:меня|него|нее|сосед\w*|хозяина)|чуж\w*|тайно|незаметно|без разрешения)\b", text)):
+                continue
         # Достать орудие удара и завладеть чужой вещью — разные действия.
         if facts.get("force_used") and re.match(
                 rf"(?:вытащил|забрал|выхватил)[аи]?\b[^.,!?]{{0,40}}\b(?:{_INSTRUMENT}|нож|топор|молоток|лом)\b",
@@ -436,6 +529,8 @@ def extract_circumstances(text: str) -> dict:
         if (argument in _ITEMS or facts.get("object_value") or facts.get("concealment")
                 or facts.get("visibility") and argument is None):
             events.append((match.start(), {"action": "завладение"}))
+            if argument in _ITEMS and match[0].startswith(("укра", "похит", "похищ")):
+                facts["theft_reported"] = True
     if (facts.get("concealment") or facts.get("visibility")) and not facts.get("person_taken") and not any(
             event["action"] == "завладение" for _, event in events):
         if match := re.search(r"(?<!\bне )\b(?:взял[аи]?|засунул[аи]?|спрятал[аи]?|положил[аи]?)\b"
@@ -456,11 +551,16 @@ def extract_circumstances(text: str) -> dict:
     if events:
         facts["events"] = [event for _, event in sorted(events)]
 
-    if re.search(r"(?<!\bне )\b(?:угрож(?:ал[аи]?|ает|ают|ая)|пригрозил[аи]?|а то (?:хуже будет|будет хуже))\b", text):
+    if _REPORTED_THREAT.search(text):
+        facts.update(threats=True, threat_to_life=True)
+    for phrase in re.split(r"[.!?;]", text):
+        if not _THREAT.search(phrase):
+            continue
         facts["threats"] = True
-        if re.search(r"\b(?:убью|убить|убийством|лишить жизни|тяжк\w* вред\w*|зарежу|зарезать|застрелить)\b", text):
+        if _LIFE_THREAT.search(phrase):
             facts["threat_to_life"] = True
-    if re.search(r"\b(?:боял(?:ся|ась)|опасал(?:ся|ась)|опасаюсь|боюсь|воспринимал[аи]? всерьез|"
+            break
+    if re.search(r"(?<!\bне )\b(?:боял(?:ся|ась)|опасал(?:ся|ась)|опасаюсь|боюсь|воспринимал[аи]? всерьез|"
                  r"реально опасал\w*|основания опасаться|угроза была реальной)\b", text):
         facts["threat_fear"] = True
     if "threats" not in facts and re.search(r"\b(?:без угроз|угроз не было|не угрожал[аи]?)\b", text):

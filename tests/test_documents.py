@@ -245,6 +245,20 @@ class IndexTests(unittest.TestCase):
         self.index.add_documents()
         self.assertIn("Изменённый", self.index.search("ст. 12")[0]["text"])
 
+    def test_embedding_model_switch_uses_a_separate_collection(self):
+        self.law("a.docx", "", "Первый текст")
+        self.index.add_documents()
+        original = self.index.manifest.read_bytes()
+        with patch("document_index_manager.EMBEDDING_MODEL", "other-model:latest"):
+            new = DocumentIndexManager(docs_path=self.root, chroma_path=self.root / "db",
+                                       embedding_fn=FixedEmbedding())
+            self.addCleanup(new.close)
+            new.add_documents()
+            self.assertNotEqual(new.collection.name, self.index.collection.name)
+            self.assertNotEqual(new.corpus_version, self.index.corpus_version)
+            self.assertEqual(self.index.manifest.read_bytes(), original)
+            self.assertEqual(len(new.search("ст. 12")), 1)
+
     def test_sources_parts_and_no_articles(self):
         for name, title, part in [("tk", "Трудовой", ""), ("gk1", "Гражданский", "первая"),
                                  ("gk2", "Гражданский", "вторая")]:

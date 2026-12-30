@@ -11,7 +11,7 @@ from context_budget import ModelContext
 from db_logger import DatabaseLogger
 from fact_extractor.semantics import SCENE_PROMPT
 from legal_provisions import articles
-from qualification import COMPARE, EXAMINE, NO_MATCH
+from qualification import ALIGN, COMPARE, EXAMINE, NO_MATCH
 from rag import RAGAssistant
 from service import QueryService
 from tests import test_bundled_uk
@@ -43,6 +43,7 @@ class EngineTests(unittest.TestCase):
         self.model = self.enterContext(patch("fact_extractor.semantics.call_chat", side_effect=self.respond))
         self.relevant = self.valid = True
         self.choose = 1
+        self.relation = "same"
         self.steps = []
         self.evidence = {}
         self.hits("157")
@@ -63,6 +64,8 @@ class EngineTests(unittest.TestCase):
         elif prompt == EXAMINE:
             result = {k: self.evidence.get(name, "?") for k, name in payload["условия"].items()}
             result.update(question="", relevant=self.relevant)
+        elif prompt == ALIGN:
+            result = dict(incident=payload["рассказ"], statute=payload["норма"], relation=self.relation)
         elif prompt == INDEPENDENT_CHECK:
             result = {"valid": self.valid}
         else:
@@ -139,6 +142,106 @@ class EngineTests(unittest.TestCase):
         self.assertIn(NO_MATCH, answer)
         self.assertNotIn("ст.", answer)
         self.review.assert_not_called()
+
+    def test_vector_reserve_requires_a_supported_scope_and_independent_check(self):
+        self.hits("260")
+        self.index.search.return_value[0]["vector_rank"] = 1
+        story = "Посторонний спилил несколько сосен."
+        self.assertIn(NO_MATCH, self.ask(story))
+        self.assertEqual([prompt for prompt, _ in self.steps], [SCENE_PROMPT, COMPARE, EXAMINE])
+        self.review.assert_not_called()
+        self.evidence = {"Соответствие деяния, предмета, субъекта и потерпевшего диспозиции": "+1"}
+        self.relation = "different"
+        self.assertIn(NO_MATCH, self.ask(story, "different"))
+        self.review.assert_not_called()
+        self.relation = "same"
+        self.valid = False
+        self.assertIn(NO_MATCH, self.ask(story, "veto"))
+        self.review.assert_called_once()
+        self.valid = True
+        self.assertIn("ст. 260", self.ask(story, "confirmed"))
+        self.assertEqual(self.steps[-1][1]["факты"], [{"id": 1, "text": story}])
+        self.assertNotIn("ст.", self.ask("Посторонний не спилил сосны.", "negative"))
+        self.assertNotIn("ст.", self.ask("Возможно, кто-то спилил сосны.", "uncertain"))
+
+    def test_translated_search_does_not_replace_the_users_evidence(self):
+        self.hits("260")
+        self.bot.fact_extractor = Mock()
+        self.bot.fact_extractor.extract.return_value = {"action": "незаконная рубка лесных насаждений"}
+        story = "Кто-то спилил сосны."
+        self.assertIn(NO_MATCH, self.ask(story))
+        self.assertIn("рубка", self.index.search.call_args.kwargs["hints"])
+        self.assertEqual(self.steps[-1][0], EXAMINE)
+        self.assertEqual(self.steps[-1][1]["факты"], [{"id": 1, "text": story}])
+        self.review.assert_not_called()
+
+    def test_new_case_after_injury_and_clarification_after_theft(self):
+        self.hits("166")
+        self.assertIn("заключении эксперта", self.ask("Сосед ударил меня по лицу."))
+        first = self.ask("Я украл собаку у соседа.")
+        self.assertIn("ст. 158", first)
+        self.assertNotIn("ст. 112", first)
+        self.assertIn("Как забрали", first)
+        second = self.ask("Ну я взял собаку и утащил её.")
+        self.assertIn("стоимость", second)
+        self.assertNotIn("Как забрали", second)
+        third = self.ask("У меня украли шапку и машину.")
+        self.assertIn("ст. 158", third)
+        self.assertNotIn("ст. 166", third)
+        car = self.ask("Со двора угнали.")
+        self.assertIn("ст. 166", car)
+        self.assertIn("только на время", car)
+        self.assertNotIn("стоимость", car)
+        self.assertNotIn("ст. 166", self.ask("Нет, хотели оставить себе."))
+
+    def test_object_only_after_reset_needs_an_action(self):
+        self.hits()
+        self.ask("Я украл собаку.")
+        self.ask("Она стоит 20 тысяч.")
+        self.ask("Другую")
+        self.model.reset_mock()
+        self.assertEqual(self.ask("Другую собаку"), "Что произошло с собакой?")
+        self.model.assert_not_called()
+        reply = self.ask("Украл")
+        self.assertIn("ст. 158", reply)
+        self.assertNotIn("значительный ущерб", reply.lower())
+        self.assertNotIn("20 тысяч", self.index.search.call_args.kwargs["evidence"])
+
+    def test_animal_injury_is_not_an_injury_to_a_person(self):
+        self.hits("112", "115")
+        self.ask("У меня украли шапку и машину.")
+        reply = self.ask("Сосед ударил собаку.")
+        self.assertIn("состоянии животного", reply)
+        self.assertNotIn("ст.", reply)
+        self.assertNotIn("ст. 112", self.ask("У неё перелом лапы."))
+
+    def test_veto_still_allows_one_new_factual_question(self):
+        self.hits()
+        self.valid = False
+        first = self.ask("Я украл собаку у соседа.")
+        self.assertIn("Как забрали", first)
+        self.assertNotIn("ст.", first)
+        second = self.ask("Я же написал.")
+        self.assertIn("стоимость", second)
+        self.assertNotIn("Как забрали", second)
+
+    def test_reminder_does_not_repeat_the_same_conclusion(self):
+        self.hits()
+        first = self.ask("Я украл собаку у соседа.")
+        reminder = self.ask("Я же написал!")
+        self.assertIn("стоимость", reminder)
+        self.assertNotIn(first.splitlines()[0], reminder)
+        self.assertNotIn("Как забрали", reminder)
+        self.assertIn("ст. 158", self.ask("Она стоила 15 тысяч рублей."))
+
+    def test_counter_force_prompts_for_context_before_the_medical_report(self):
+        self.hits()
+        first = self.ask("Двое начали толкать меня и лезть в драку. Я одного ударил, он упал.")
+        self.assertIn("нападение", first)
+        self.assertNotIn("заключении эксперта", first)
+        second = self.ask("Оно уже закончилось.")
+        self.assertNotIn("нападение", second)
+        self.assertIn("заключении эксперта", second)
 
     def test_veto_and_no_previous_draft_in_context(self):
         self.valid = False

@@ -2,9 +2,97 @@ import unittest
 
 from fact_extractor.circumstances import extract_circumstances
 from fact_extractor.query_builder import QueryBuilder
+from case_analysis import assess_case, eligible_candidate
+from tests.test_qualification import THEFT, statute
 
 
 class CircumstancesTests(unittest.TestCase):
+    def test_taking_keeps_the_method_open(self):
+        for text in ("Я украл собаку у соседа.", "Похитили коня.", "Котёнка украли.", "У меня украли шапку и машину.",
+                     "Взял щенка и утащил его."):
+            with self.subTest(text=text):
+                facts = extract_circumstances(text)
+                self.assertIn({"action": "завладение"}, facts["events"])
+                self.assertNotIn("person_taken", facts)
+                self.assertNotIn("visibility", facts)
+                _, sources = assess_case(statute(THEFT), text, facts)
+                self.assertEqual(sources[0]["meta"]["article"], "41")
+                self.assertTrue(sources[0]["article_only"])
+                self.assertIn("Как забрали", sources[0]["next_question"])
+        for text in ("Своего пса забрал из клиники.", "Вытащил кошку из воды.", "Собаку не украл.",
+                     "Утащил свою собаку к ветеринару.",
+                     "Похитили ребёнка с собакой.", "У меня украли время."):
+            with self.subTest(text=text):
+                self.assertNotIn("events", extract_circumstances(text))
+
+    def test_absence_is_not_taking(self):
+        for text in ("Повернулся — ни куртки, ни телефона в кармане.", "Ни ключей ни кошелька.",
+                     "В сумке не оказалось телефона.", "Кошелька не нашлось.", "Обнаружил пропажу денег."):
+            with self.subTest(text=text):
+                facts = extract_circumstances(text)
+                self.assertTrue(facts.get("missing_property"))
+                self.assertNotIn("events", facts)
+                self.assertNotIn("pickpocket_from_person", facts)
+        for text in ("Не оказалось времени.", "В телефоне не нашлось контактов.",
+                     "Не обнаружил пропажу денег.", "Ни денег, ни телефона не брал.",
+                     "Не трогал ни телефона, ни кошелька.", "Ни матери, ни дочери дома."):
+            with self.subTest(text=text):
+                self.assertNotIn("missing_property", extract_circumstances(text))
+
+    def test_prepayment_and_blocking_are_grounds_for_a_question(self):
+        text = ("Продавец просил предоплату 10 тысяч, чтобы никому другому не отдал. "
+                "Я перевела, а он меня в чс кинул и удалил объявление.")
+        facts = extract_circumstances(text)
+        self.assertTrue(facts["transfer"])
+        self.assertTrue(facts["prepayment_dispute"])
+        self.assertNotIn("deception", facts)
+        docs = statute(THEFT)
+        _, sources = assess_case(docs, text, facts)
+        self.assertEqual(sources[0]["meta"]["article"], "42")
+        self.assertTrue(sources[0]["article_only"])
+        self.assertIn("до перевода", sources[0]["next_question"])
+        hit = {**sources[0], "excerpt": sources[0]["computed"][2]}
+        self.assertTrue(eligible_candidate(hit, facts))
+        corrected = {**facts, "deception": False}
+        self.assertFalse(eligible_candidate(hit, corrected))
+        self.assertIsNone(assess_case(docs, text, corrected))
+        for text in ("Перевёл предоплату продавцу.", "Перевёл предоплату, и банк заблокировал карту.",
+                     "Я не переводила предоплату, продавец меня заблокировал."):
+            with self.subTest(text=text):
+                self.assertNotIn("prepayment_dispute", extract_circumstances(text))
+
+    def test_reported_threat_and_fear_are_separate(self):
+        for text in ("Орал что зарежет меня и ребёнка.", "Он крикнул: «Я тебя убью!»",
+                     "Написал, что меня застрелит."):
+            with self.subTest(text=text):
+                facts = extract_circumstances(text)
+                self.assertTrue(facts.get("threat_to_life"))
+                self.assertNotIn("threat_fear", facts)
+                self.assertNotIn("death", facts)
+        for text in ("Сказал, что не тронет меня.", "Я боюсь, что он меня убьёт.",
+                     "Орал, что зарежет курицу.", "Не сказал, что убьёт меня.",
+                     "Он угрожал увольнением. Я боюсь, что он меня убьёт."):
+            with self.subTest(text=text):
+                self.assertNotIn("threat_to_life", extract_circumstances(text))
+        self.assertNotIn("threat_fear", extract_circumstances("Я не боюсь."))
+
+    def test_bank_call_and_transfer_need_independent_confirmation(self):
+        text = "Мне сказали, что это служба безопасности банка. Я перевёл сбережения на «безопасный счёт»."
+        facts = extract_circumstances(text)
+        self.assertTrue(facts.get("safe_account_transfer"))
+        self.assertNotIn("deception", facts)
+        _, sources = assess_case(statute(THEFT), text, facts)
+        self.assertEqual(sources[0]["meta"]["article"], "42")
+        self.assertTrue(sources[0]["article_only"])
+        self.assertIn("получателе", sources[0]["next_question"])
+        for text in ("Я перевёл сбережения на резервный счёт.",
+                     "Сотрудник банка позвонил. Я не переводил деньги на безопасный счёт.",
+                     "Он представился сотрудником банка. Я пришёл в отделение."):
+            with self.subTest(text=text):
+                facts = extract_circumstances(text)
+                self.assertNotIn("safe_account_transfer", facts)
+                self.assertNotIn("deception", facts)
+
     def test_role_of_officer_and_actual_use_of_object(self):
         actor = extract_circumstances("Я полицейский при исполнении, ударил человека рукой.")
         self.assertNotIn("official_target", actor)

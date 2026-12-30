@@ -26,7 +26,12 @@ class QueryBuilder:
             terms.append("группа лиц")
         for key, term in (
             ("force_used", "применение насилия"),
-            ("threats", "угроза"),
+            ("threats", "угроза убийством или причинением тяжкого вреда здоровью"
+             if facts.get("threat_to_life") else "угроза"),
+            ("theft_reported", "хищение чужого имущества"),
+            ("missing_property", "пропажа имущества"),
+            ("prepayment_dispute", "получение предоплаты обман или злоупотребление доверием"),
+            ("safe_account_transfer", "получение денег путем обмана злоупотребление доверием"),
             ("pickpocket_from_person", "из одежды сумки или другой ручной клади при потерпевшем"),
             ("illegal_entry", "незаконное проникновение"),
             ("vulnerable_victim", "уязвимый потерпевший"),
