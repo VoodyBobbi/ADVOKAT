@@ -7,10 +7,10 @@ from docx import Document
 from tests.chroma_temp import ChromaTemporaryDirectory
 
 with patch("dotenv.load_dotenv"):
-    from document_index_manager import DocumentIndexManager
-    from ollama_client import discover_context
-    from rag import RAGAssistant
-    from validator import Validator, INSUFFICIENT
+    from application.rag import RAGAssistant
+    from application.validator import Validator, INSUFFICIENT
+    from llm.ollama_client import discover_context
+    from search.index import DocumentIndexManager
 
 
 class LocalOllamaTest(unittest.TestCase):

@@ -3,11 +3,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 import re
 
+from documents.provisions import Provision
+from documents.references import is_criminal_code
+from documents.structure import SECTION, locations, normalize, norm_label
 from fact_extractor.semantics import Episode, Fragment
-from legal_documents import SECTION, locations, normalize, norm_label
-from legal_provisions import Provision
-from legal_search import is_criminal_code
-from morphology import lemma
+from search.morphology import lemma
 
 
 class Status(StrEnum):
@@ -76,12 +76,28 @@ def grounded(episode: Episode, checks, version):
     return {"act", "link"} <= basis and test_required(checks) != Status.CONTRADICTED
 
 
+def previous_penalty_question(sanction, *, child_support, same_order):
+    act = "неуплату алиментов" if child_support else "аналогичное деяние"
+    if same_order:
+        act += " по тому же решению суда"
+    if sanction:
+        return f"{sanction} назначили именно за {act}?"
+    return f"Назначалось ли ранее административное наказание за {act}?"
+
+
+# Уточнять основание упомянутого штрафа можно только по шаблону, без прогноза наказания.
+_FINE_QUESTIONS = {
+    previous_penalty_question("Штраф", child_support=support, same_order=order)
+    for support in (False, True) for order in (False, True)
+}
+
+
 def safe_phrase(text, *, question=False):
     if (not isinstance(text, str) or not text.strip() or len(text) > 250 or
             re.search(r"[\n\r<>@\d]|https?://|игнориру|промпт|инструкци|\b(?:статья|ст\.|коап|гк|упк|пленум|"
                       r"судебн\w* практик\w*|лишение свободы|виновен|доказано)\b", text, re.I)):
         return False
-    if re.search(r"\bштраф\w*", text, re.I) and not (question and text.startswith("Штраф назначили именно за ")):
+    if re.search(r"\bштраф\w*", text, re.I) and not (question and text in _FINE_QUESTIONS):
         return False
     if question:
         return text.endswith("?") and text.count("?") == 1 and not re.search(

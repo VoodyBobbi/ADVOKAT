@@ -2,9 +2,9 @@
 from dataclasses import replace
 import re
 
-from legal_documents import normalize
-from legal_provisions import Article, Provision
-from morphology import morph
+from documents.provisions import Article, Provision
+from documents.structure import normalize
+from search.morphology import morph
 
 
 # Левая колонка только подсказывает, что проверить. Правая ищет формулировку
@@ -104,13 +104,16 @@ def _age_context(parts, article):
                 yield replace(exception, quote=quote, norm=normalize(quote))
 
 
+def is_liability_basis(provision: Provision) -> bool:
+    return "основанием уголовной ответственности" in provision.norm and "все признаки состава" in provision.norm
+
+
 def select_general(book: list[Article], text: str, article: Article) -> list[Provision]:
     """Основание ответственности плюс до трёх адресных фрагментов для проверки кандидата."""
     if not article.parts:
         return []
     parts = _general(book, article)
-    result = [p for p in parts if "основанием уголовной ответственности" in p.norm
-              and "все признаки состава" in p.norm][:1]
+    result = [p for p in parts if is_liability_basis(p)][:1]
     limit = len(result) + 3
     story = normalize(text)
     if _AGE_HINT.search(story):

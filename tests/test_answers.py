@@ -5,14 +5,14 @@ import unittest
 from unittest.mock import Mock, patch
 
 with patch("dotenv.load_dotenv"):
-    from cache import ResponseCache
-    from context_budget import ModelContext
-    from db_logger import DatabaseLogger
-    from docx_reader import Block
-    from legal_documents import chunk_document
-    from rag import RAGAssistant
-    from service import QueryService
-    from validator import INSUFFICIENT, Validator
+    from application.rag import RAGAssistant
+    from application.service import QueryService
+    from application.validator import INSUFFICIENT, Validator
+    from documents.docx_reader import Block
+    from documents.structure import chunk_document
+    from llm.context_budget import ModelContext
+    from storage.cache import ResponseCache
+    from storage.db_logger import DatabaseLogger
 
 
 QUESTION = "Каков срок по ст. 5 ТК РФ?"
@@ -38,9 +38,9 @@ class AnswerTests(unittest.TestCase):
         item["meta"].update(title="Трудовой кодекс РФ", label="Трудовой кодекс РФ, ред. от 05.01.2025",
                             version="test", revision="2025-01-05", number="007")
         self.index.search.return_value = [item]
-        self.chat = self.enterContext(patch("rag.call_chat", side_effect=lambda *a, **k:
+        self.chat = self.enterContext(patch("application.rag.call_chat", side_effect=lambda *a, **k:
                                            "срок, уведомление" if k["max_tokens"] == 60 else draft()))
-        self.verify = self.enterContext(patch("validator.call_chat", return_value='{"valid":true}'))
+        self.verify = self.enterContext(patch("application.validator.call_chat", return_value='{"valid":true}'))
         self.service = self.new_service("A")
 
     def new_service(self, version):

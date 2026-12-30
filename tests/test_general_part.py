@@ -3,10 +3,10 @@ from dataclasses import asdict
 from pathlib import Path
 import unittest
 
-from document_reader import read_document
-from general_part import explicit_barriers, select_general
-from legal_documents import chunk_document, locations, parse_act
-from legal_provisions import articles
+from documents.provisions import articles
+from documents.reader import read_document
+from documents.structure import chunk_document, locations, parse_act
+from qualification.general_part import explicit_barriers, select_general
 from tests.test_qualification import statute
 
 

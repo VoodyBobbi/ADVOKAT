@@ -6,8 +6,8 @@ import unittest
 from unittest.mock import patch, Mock
 
 with patch("dotenv.load_dotenv"):
-    from context_budget import ContextOverflow, ModelContext, DOCUMENT_RULE
-    from ollama_client import call_chat, ensure_advokat_model
+    from llm.context_budget import ContextOverflow, ModelContext, DOCUMENT_RULE
+    from llm.ollama_client import call_chat, ensure_model, ensure_ollama
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -18,43 +18,68 @@ class ConfigurationTests(unittest.TestCase):
         self.source = self.root / "Modelfile"
         self.stamp = self.root / ".modelfile.sha256"
         self.source.write_bytes(b"FROM test")
-        self.models = self.enterContext(patch("ollama_client._installed", return_value={"advokat:latest"}))
+        self.models = self.enterContext(patch("llm.ollama_client._api", return_value={
+            "models": [{"name": "advokat:latest", "digest": "initial"}]
+        }))
         self.create = self.enterContext(patch("subprocess.run", return_value=Mock(returncode=0)))
 
     def test_create_change_missing_and_repeat(self):
-        digest = ensure_advokat_model(self.root)
+        digest = ensure_model(self.root, model="advokat")
         self.assertEqual(self.stamp.read_text(), hashlib.sha256(self.source.read_bytes()).hexdigest())
         self.assertEqual(self.create.call_args.args[0], ["ollama", "create", "advokat", "-f", "Modelfile"])
         self.assertEqual(self.create.call_args.kwargs["cwd"], self.root)
-        self.assertEqual(ensure_advokat_model(self.root), digest)
+        self.assertEqual(ensure_model(self.root, model="advokat"), digest)
         self.create.assert_called_once()
         self.source.write_bytes(b"FROM changed")
-        self.assertNotEqual(ensure_advokat_model(self.root), digest)
-        self.models.side_effect = [set(), {"advokat"}]
-        ensure_advokat_model(self.root)
+        self.assertNotEqual(ensure_model(self.root, model="advokat"), digest)
+        self.models.side_effect = [{"models": []}, {"models": [{"model": "advokat"}]}]
+        ensure_model(self.root, model="advokat")
         self.models.side_effect = None
         self.stamp.write_bytes(b"\xff")
-        ensure_advokat_model(self.root)
+        ensure_model(self.root, model="advokat")
         self.assertEqual(self.create.call_count, 4)
 
     def test_failure_does_not_commit_hash(self):
         self.stamp.write_text("old")
         self.create.return_value = Mock(returncode=1, stderr="ошибка создания")
         with self.assertRaisesRegex(RuntimeError, "ошибка создания"):
-            ensure_advokat_model(self.root)
+            ensure_model(self.root, model="advokat")
         self.assertEqual(self.stamp.read_text(), "old")
         self.create.return_value = Mock(returncode=0)
-        self.models.return_value = set()
+        self.models.return_value = {"models": []}
         with self.assertRaisesRegex(RuntimeError, "отсутствует"):
-            ensure_advokat_model(self.root)
+            ensure_model(self.root, model="advokat")
         self.source.unlink()
         with self.assertRaisesRegex(RuntimeError, "Modelfile"):
-            ensure_advokat_model(self.root)
+            ensure_model(self.root, model="advokat")
         self.assertEqual(self.stamp.read_text(), "old")
+
+    def test_external_model_uses_installed_digest_without_modelfile(self):
+        self.source.unlink()
+        self.models.return_value = {"models": [{"name": "other:latest", "digest": "v1"}]}
+        self.assertEqual(ensure_model(self.root, model="other"), "v1")
+        self.models.return_value = {"models": [{"model": "other:latest", "digest": "v2"}]}
+        self.assertEqual(ensure_model(self.root, model="other:latest"), "v2")
+        with self.assertRaisesRegex(RuntimeError, "MODEL_NAME"):
+            ensure_model(self.root, model="other:missing")
+        self.create.assert_not_called()
+        self.assertFalse(self.stamp.exists())
+
+    def test_ollama_auto_start_respects_configured_host(self):
+        with patch("llm.ollama_client._is_ollama_running", side_effect=[False, True, False]), \
+                patch("subprocess.Popen") as serve:
+            local = "http://127.0.0.1:12345"
+            with patch("llm.ollama_client.OLLAMA_URL", local):
+                ensure_ollama()
+            self.assertEqual(serve.call_args.kwargs["env"]["OLLAMA_HOST"], local)
+            with patch("llm.ollama_client.OLLAMA_URL", "https://example.invalid"), \
+                    self.assertRaisesRegex(RuntimeError, "OLLAMA_URL"):
+                ensure_ollama()
+            serve.assert_called_once()
 
     def test_both_transports(self):
         result = {"message": {"content": "проверка"}}
-        with patch("ollama.Client") as client, patch("ollama_client._api", return_value=result) as api:
+        with patch("ollama.Client") as client, patch("llm.ollama_client._api", return_value=result) as api:
             chat = client.return_value.__enter__.return_value.chat
             chat.return_value = result
             for temp, tokens in [(0.1, 1024), (0.0, 60), (0.0, 64)]:

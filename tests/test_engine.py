@@ -5,18 +5,18 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from cache import ResponseCache
-from case_evidence import Status
-from context_budget import ModelContext
-from db_logger import DatabaseLogger
+from application.rag import RAGAssistant
+from application.service import QueryService
+from application.validator import INDEPENDENT_CHECK, Validator
+from documents.provisions import articles
 from fact_extractor.semantics import SCENE_PROMPT
-from legal_provisions import articles
-from qualification import ALIGN, COMPARE, EXAMINE, NO_MATCH
-from rag import RAGAssistant
-from service import QueryService
+from llm.context_budget import ModelContext
+from qualification.engine import ALIGN, COMPARE, EXAMINE, NO_MATCH
+from qualification.evidence import Status
+from storage.cache import ResponseCache
+from storage.db_logger import DatabaseLogger
 from tests import test_bundled_uk
 from tests.test_qualification import COURTYARD, SHOP
-from validator import INDEPENDENT_CHECK, Validator
 
 FAMILY = ("Когда мы с женой разошлись, дочка осталась жить со мной, а бывшей суд назначил алименты. "
           "Она ни копейки за два года не перевела. На звонки не отвечает, по прописке не живёт. "
@@ -40,7 +40,7 @@ class EngineTests(unittest.TestCase):
         self.review = self.enterContext(patch.object(validator, "verify_review", wraps=validator.verify_review))
         self.bot = QueryService(RAGAssistant(self.index, self.ctx, db, version="new"),
                                 self.cache, db, validator, version_for=lambda version: "new")
-        self.model = self.enterContext(patch("fact_extractor.semantics.call_chat", side_effect=self.respond))
+        self.model = self.enterContext(patch("llm.structured.call_chat", side_effect=self.respond))
         self.relevant = self.valid = True
         self.choose = 1
         self.relation = "same"

@@ -2,6 +2,9 @@
 from decimal import Decimal
 import re
 
+from documents.provisions import articles
+from documents.references import references
+from documents.structure import normalize
 from fact_extractor.dialog import (
     AGE_QUESTION, AGREEMENT_QUESTION, DAMAGE_QUESTION, DANGER_QUESTION, DRIVER_QUESTION,
     DRIVING_HISTORY_QUESTION, DUTY_QUESTION,
@@ -13,9 +16,7 @@ from fact_extractor.dialog import (
 )
 from fact_extractor.money import display_rubles, exceeds, ruble_values
 from fact_extractor.schema import GroupType, HarmSeverity, ViolenceDanger, Visibility
-from legal_documents import normalize
-from legal_provisions import Assessment, articles
-from legal_search import references
+from qualification.assessment import Assessment
 
 
 def _possible_deception(facts):
@@ -73,9 +74,9 @@ def eligible_candidate(doc, facts, story=""):
         )):
             return False
     if "умышленное причинение" in law and "вреда здоровью" in law:
-        return facts.get("state_of_mind") != "неосторожно" and facts.get("victim_harm_severity") != "нет"
+        return facts.get("state_of_mind") != "неосторожно" and facts.get("victim_harm_severity") != HarmSeverity.NONE
     if "тайное хищение" in law:
-        return not facts.get("taking_denied") and facts.get("visibility") != "видели"
+        return not facts.get("taking_denied") and facts.get("visibility") != Visibility.SEEN
     if "повреждение чужого имущества" in law:
         return facts.get("damage") is True and facts.get("damage_intent") is not False
     return True
@@ -238,7 +239,7 @@ def _theft(result, book, facts, actions):
     if not result.claims and facts.get("group_type") in {GroupType.GROUP_BY_AGREEMENT, GroupType.ORGANIZED}:
         _group(result, theft, facts)
         if result.claims:
-            result.claims[0]["text"] = "Кража. " + result.claims[0]["text"]
+            result.claims[0].text = "Кража. " + result.claims[0].text
     if not result.claims:
         if missing:
             text = "Возможна кража. Известно о пропаже имущества, тайное изъятие пока не подтверждено"
@@ -257,7 +258,7 @@ def _theft(result, book, facts, actions):
                 result.ask(10, PRICE_QUESTION, note)
             else:
                 result.ask(18, "Какова точная общая стоимость пропавшего имущества?", note)
-    if not has_size and not any(s.get("base") and not s["alternative"] for s in result.sources):
+    if not has_size and not any(c.base and not c.alternative for c in result.claims):
         if price:
             _significant(result, theft, facts, price)
         # Минимум значительного ущерба ничего не говорит о границе мелкого хищения.
@@ -609,13 +610,15 @@ def _information(result, book, facts):
                 result.ask(1, SECRET_QUESTION)
 
 
-def assess_case(docs, query, facts, *, asked=(), book=None):
-    """Проверяем основной состав и дополнительные признаки по одному и тому же акту."""
+def assess_case(docs, query, facts, *, asked=()):
     if not isinstance(docs, dict) or not docs:
         return None
+    return assess_book(articles(docs, query), facts).result(asked, case=True)
+
+
+def assess_book(book, facts) -> Assessment:
+    """Проверяем основной состав и дополнительные признаки по одному и тому же акту."""
     actions = {event["action"] for event in facts.get("events", [])}
-    if book is None:
-        book = articles(docs, query)
     result = Assessment()
     _driving(result, book, facts)
     _property_loss(result, book, facts, actions)
@@ -624,7 +627,7 @@ def assess_case(docs, query, facts, *, asked=(), book=None):
             if article := _by_definition(book, "убийство", "умышленное причинение смерти"):
                 _apply(result, article, facts, "Убийство — указано умышленное причинение смерти")
         elif not result.claims:
-            return None
+            return result
     _personal_liberty(result, book, facts)
     _information(result, book, facts)
     if facts.get("correspondence"):
@@ -641,9 +644,7 @@ def assess_case(docs, query, facts, *, asked=(), book=None):
     ):
         _injuries(result, book, facts)
     _damage(result, book, facts)
-    if result.sources and not result.sources[0].get("excluded"):
-        result.sources[0]["case"] = True
-    return result.result(asked)
+    return result
 
 
 def answer_criteria(docs, query, facts):

@@ -3,16 +3,16 @@ import json
 import logging
 import re
 
-from case_analysis import answer_criteria, assess_case, eligible_candidate, size_condition, specific_provision
+from application.validator import answer_format, case_format, case_sentences
 from config import MODEL_NAME, MAX_MEMORY_MESSAGES, MEMORY_RESTORE_LIMIT
-from context_budget import ANSWER_TOKENS, TERMS_TOKENS, DOCUMENT_RULE, ContextOverflow
+from documents.provisions import articles, conditions
+from documents.references import codes, is_criminal_code, matches_norm, references, source_filter
+from documents.structure import locations, normalize
 from fact_extractor.circumstances import extract_circumstances
 from fact_extractor.dialog import case_facts, extract_topic_reset_query, standalone_story
-from legal_documents import locations, normalize
-from legal_provisions import articles, conditions
-from legal_search import codes, is_criminal_code, matches_norm, references, source_filter
-from ollama_client import call_chat
-from validator import answer_format, case_format, case_sentences
+from llm.context_budget import ANSWER_TOKENS, TERMS_TOKENS, DOCUMENT_RULE, ContextOverflow
+from llm.ollama_client import call_chat
+from qualification.analysis import answer_criteria, assess_case, eligible_candidate, size_condition, specific_provision
 
 logger = logging.getLogger(__name__)
 SYSTEM_PROMPT = f"""Ты помогаешь квалифицировать действия по УК РФ. Отвечай кратко по-русски.

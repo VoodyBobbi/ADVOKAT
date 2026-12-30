@@ -5,17 +5,17 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from application.rag import RAGAssistant
+from application.service import QueryService
+from application.validator import Validator
+from documents.provisions import articles
+from documents.reader import read_document
+from documents.references import references, select_ids
+from documents.structure import chunk_document, parse_act
+from llm.context_budget import ModelContext
+from storage.cache import ResponseCache
+from storage.db_logger import DatabaseLogger
 from tests.test_qualification import COURTYARD, SHOP
-from cache import ResponseCache
-from context_budget import ModelContext
-from db_logger import DatabaseLogger
-from document_reader import read_document
-from legal_documents import chunk_document, parse_act
-from legal_provisions import articles
-from legal_search import references, select_ids
-from rag import RAGAssistant
-from service import QueryService
-from validator import Validator
 
 
 class BundledCodeTests(unittest.TestCase):
@@ -40,8 +40,8 @@ class BundledCodeTests(unittest.TestCase):
         db = DatabaseLogger(state / "logs.db")
         rag = RAGAssistant(self.index, ctx, db, version="test")
         self.service = QueryService(rag, ResponseCache(state / "cache.db"), db, Validator(ctx))
-        self.enterContext(patch("rag.call_chat", side_effect=AssertionError("лишняя генерация")))
-        self.enterContext(patch("validator.call_chat", side_effect=AssertionError("лишняя генерация")))
+        self.enterContext(patch("application.rag.call_chat", side_effect=AssertionError("лишняя генерация")))
+        self.enterContext(patch("application.validator.call_chat", side_effect=AssertionError("лишняя генерация")))
 
     def ask(self, query, user="one"):
         answer = self.service.answer_query(query, user, "test", "test")

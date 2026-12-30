@@ -22,10 +22,10 @@
 
 | Участок | Изменённые и добавленные файлы |
 |---|---|
-| Запуск, диалог и маршрутизация | `main.py`, `service.py`, `rag.py` |
-| Смысловой разбор, последовательность действий и роли | `fact_extractor/semantics.py`, `fact_extractor/circumstances.py`, `fact_extractor/dialog.py`, `fact_extractor/driving.py`, `fact_extractor/taking.py`, `morphology.py` |
-| Документ, поиск и отбор норм | `document_index_manager.py`, `legal_provisions.py`, `case_candidates.py`, `general_part.py` |
-| Проверка и подготовка ответа | `case_analysis.py`, `case_evidence.py`, `norm_conditions.py`, `qualification.py`, `validator.py` |
+| Запуск, диалог и маршрутизация | `main.py`, `application/service.py`, `application/rag.py` |
+| Смысловой разбор, последовательность действий и роли | `fact_extractor/semantics.py`, `fact_extractor/circumstances.py`, `fact_extractor/dialog.py`, `fact_extractor/driving.py`, `fact_extractor/taking.py`, `search/morphology.py` |
+| Документ, поиск и отбор норм | `search/index.py`, `documents/provisions.py`, `qualification/candidates.py`, `qualification/general_part.py` |
+| Проверка и подготовка ответа | `qualification/analysis.py`, `qualification/evidence.py`, `qualification/norm_conditions.py`, `qualification/engine.py`, `application/validator.py` |
 | Тесты | `tests/test_ambiguity.py`, `tests/test_candidate_search.py`, `tests/test_engine.py`, `tests/test_evidence.py`, `tests/test_general_part.py`, `tests/live_uk.py` |
 | Документация | [README.md](README.md), этот отчёт |
 

@@ -6,21 +6,21 @@ from zipfile import ZipFile
 
 from docx import Document
 
-from document_reader import read_document
-from legal_documents import chunk_document, locations, parse_act
-from legal_search import select_ids
-from pdf_reader import pdf_blocks
+from documents.pdf_reader import pdf_blocks
+from documents.reader import read_document
+from documents.references import select_ids
+from documents.structure import chunk_document, locations, parse_act
 from tests.chroma_temp import ChromaTemporaryDirectory
 from tests.test_documents import FixedEmbedding, make_docx
 
 with patch("dotenv.load_dotenv"):
-    from cache import ResponseCache
-    from context_budget import ModelContext
-    from db_logger import DatabaseLogger
-    from document_index_manager import DocumentIndexManager
-    from rag import RAGAssistant
-    from service import QueryService
-    from validator import Validator
+    from application.rag import RAGAssistant
+    from application.service import QueryService
+    from application.validator import Validator
+    from llm.context_budget import ModelContext
+    from search.index import DocumentIndexManager
+    from storage.cache import ResponseCache
+    from storage.db_logger import DatabaseLogger
 
 TITLE = "Уголовный кодекс РФ от 01.01.2000 № 25"
 ARTICLE = "Статья 80. Тест"
@@ -82,7 +82,7 @@ class ReadFormatTests(unittest.TestCase):
             self.assert_law(rtf.encode(), "old." + suffix)
 
     def test_templates_and_docm(self):
-        from document_reader import _WORD_TYPES, _WORD_TYPE
+        from documents.reader import _WORD_TYPES, _WORD_TYPE
 
         for content_type in _WORD_TYPES:
             output = io.BytesIO()
@@ -132,10 +132,10 @@ class ReadFormatTests(unittest.TestCase):
 
         data = io.BytesIO()
         Image.new("RGB", (40, 40), "white").save(data, format="PDF")
-        with patch("pdf_reader._recognize", return_value="\n".join((TITLE, ARTICLE, LINE))) as ocr:
+        with patch("documents.pdf_reader._recognize", return_value="\n".join((TITLE, ARTICLE, LINE))) as ocr:
             self.assert_law(data.getvalue(), "scan.pdf")
             ocr.assert_called_once()
-        with patch("pdf_reader._recognize", return_value=""):
+        with patch("documents.pdf_reader._recognize", return_value=""):
             with self.assertRaisesRegex(ValueError, "распознать"):
                 read_document(data.getvalue(), "scan.pdf")
 
@@ -196,7 +196,7 @@ class FormatIndexTests(unittest.TestCase):
         self.assertEqual({d["meta"]["source"] for d in self.index.all_docs.values()}, {"law.docx"})
         self.assertFalse(self.index.search("ст. 80 ГК РФ"))
         make_docx(self.root / "conflict.docx", TITLE, ARTICLE, "1. Конфликтующий текст.")
-        with self.assertLogs("document_index_manager", level="WARNING"), self.assertRaisesRegex(RuntimeError, "УК РФ"):
+        with self.assertLogs("search.index", level="WARNING"), self.assertRaisesRegex(RuntimeError, "УК РФ"):
             self.index.refresh()
 
     def test_independent_later_clause_and_no_general_or_invented_action(self):
@@ -256,7 +256,7 @@ class FormatIndexTests(unittest.TestCase):
         service = QueryService(rag, ResponseCache(self.root / "cache.db", version=version), log,
                                Validator(ctx), version_for=lambda v: v)
         query = "У меня тайно украли велосипед."
-        with patch("validator.call_chat", return_value='{"valid":true}'), patch("rag.call_chat") as llm:
+        with patch("application.validator.call_chat", return_value='{"valid":true}'), patch("application.rag.call_chat") as llm:
             answer = service.answer_query(query, "a", "", "test")
             self.assertIn("ст. 80, ч. 1 УК РФ", answer)
             self.assertEqual(service.cache.get(query), answer)
@@ -269,5 +269,5 @@ class FormatIndexTests(unittest.TestCase):
             self.assertIn("ст. 81, ч. 1 УК РФ", service.answer_query("7000 рублей.", "a", "", "test"))
             llm.assert_not_called()
             law.unlink()
-            with self.assertLogs("service", level="WARNING"):
+            with self.assertLogs("application.service", level="WARNING"):
                 self.assertIn("обновить", service.answer_query(query, "b", "", "test"))

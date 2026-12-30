@@ -1,4 +1,5 @@
 """Нейтральное дополнение поискового запроса. Поддерживает текущую схему mT5."""
+from .schema import GroupType, Visibility
 
 
 class QueryBuilder:
@@ -23,7 +24,7 @@ class QueryBuilder:
                     "vulnerable_victim_type", "weapon", "motive", "intent", "recidivism", "state_of_mind"):
             collect(facts.get(key))
         if facts.get("group") is True and facts.get("group_type") in (None, "", "неизвестно"):
-            terms.append("группа лиц")
+            terms.append(GroupType.GROUP.value)
         for key, term in (
             ("force_used", "применение насилия"),
             ("threats", "угроза убийством или причинением тяжкого вреда здоровью"
@@ -39,8 +40,8 @@ class QueryBuilder:
         ):
             if facts.get(key) is True:
                 terms.append(term)
-        if facts.get("visibility") == "видели":
+        if facts.get("visibility") == Visibility.SEEN:
             terms.append("в присутствии очевидцев")
-        elif facts.get("visibility") == "не видели":
+        elif facts.get("visibility") == Visibility.NOT_SEEN:
             terms.append("незаметно")
         return " ".join(dict.fromkeys(terms))[:500]

@@ -1,15 +1,14 @@
 """Единая выдача гипотез из поиска и расчётов. Ни одна ещё не является ответом."""
 from dataclasses import dataclass, field
-import json
 import re
 
-from case_analysis import assess_case, eligible_candidate, size_condition, specific_provision
-from case_evidence import label
-from document_index_manager import VECTOR_ARTICLE_LIMIT, has_textual_basis
+from documents.provisions import Article, Provision
+from documents.structure import normalize
 from fact_extractor.circumstances import extract_circumstances, statements
 from fact_extractor.dialog import case_facts
-from legal_documents import normalize
-from legal_provisions import Article, Provision
+from qualification.analysis import assess_book, eligible_candidate, size_condition, specific_provision
+from qualification.evidence import label
+from search.lexicon import VECTOR_ARTICLE_LIMIT, has_textual_basis
 
 
 @dataclass
@@ -51,39 +50,32 @@ def episode_hints(episode):
     return case_facts(current, extract_circumstances(current), messages)
 
 
-def _proposals(docs, lookup, facts, asked):
-    proposed = assess_case(docs, "", facts, asked=asked, book=list(lookup.values()))
-    if not proposed:
-        return []
-    raw, sources = proposed
+def _proposals(lookup, facts, asked):
+    proposed = assess_book(list(lookup.values()), facts)
     result = []
-    for claim, source in zip(json.loads(raw)["claims"], sources, strict=True):
-        article = lookup.get(source["meta"]["article"])
-        if not article:
-            continue
-        provision = next((p for p in article.parts if p.path == source["path"] and p.quote == claim["quote"]), None)
-        if not provision:
-            continue
+    for claim in proposed.claims:
+        provision = claim.provision
+        article = lookup[provision.doc["meta"]["article"]]
         if "note" in provision.path:
             parent = next((c for c in result if c.article is article), None)
             if parent:
-                parent.notes.append((provision, claim["text"]))
+                parent.notes.append((provision, claim.text))
             continue
-        item = Candidate(article, provision, source.get("base"), claim["text"],
-                         conditional=source["alternative"], article_only=source["article_only"],
-                         excluded=bool(source.get("excluded")), proposal=True)
+        item = Candidate(article, provision, claim.base, claim.text,
+                         conditional=claim.alternative, article_only=claim.article_only,
+                         excluded=claim.excluded, proposal=True)
         result.append(item)
-    first = sources[0]
-    if result and first.get("next_question"):
-        basis = first.get("question_basis")
+    question, basis = proposed.next_question(asked)
+    if result and question:
         parent = next((c for c in result if basis and basis in c.article.parts), result[0])
         parent.basis = basis or parent.provision
-        parent.question = first["next_question"]
+        parent.question = question
     return result
 
 
 def _retrieved(article, passage, facts):
-    part = next((p for p in article.parts if p.norm == normalize(passage) and "note" not in p.path), None)
+    normalized = normalize(passage)
+    part = next((p for p in article.parts if p.norm == normalized and "note" not in p.path), None)
     if not part:
         return None
     candidate = Candidate(article, part)
@@ -111,7 +103,7 @@ def candidates(index, book, episode, asked, hints):
     lookup = {a.parts[0].doc["meta"]["article"]: a for a in book if a.parts
               and (not marked or a.parts[0].doc["meta"].get("special_part"))}
     facts = episode_hints(episode)
-    result = _proposals(index.all_docs, lookup, facts, asked)
+    result = _proposals(lookup, facts, asked)
     asserted = statements(normalize(episode.text))
     terms = ", ".join(filter(None, (episode.terms, episode.act, episode.target, episode.actor)))
     hits = index.search(episode.text, scope="УК РФ", terms=terms, hints=hints,
@@ -149,9 +141,11 @@ def related_norms(candidate, book):
         if provision and provision not in known:
             known.append(provision)
     # Примечание с повтором условий нужной части идёт раньше соседних определений.
+    main_words = set(re.findall(r"[а-я]{5,}", main.norm))
+
     def overlap(part):
         words = set(re.findall(r"[а-я]{5,}", part.norm))
-        return len(words & set(re.findall(r"[а-я]{5,}", main.norm)))
+        return len(words & main_words)
 
     notes = sorted((p for p in article.parts if "note" in p.path), key=overlap, reverse=True)
     for p in notes:

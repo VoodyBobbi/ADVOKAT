@@ -6,6 +6,7 @@ import re
 from typing import Callable
 
 logger = logging.getLogger(__name__)
+DEFAULT_CONTEXT_SIZE = 4096
 ANSWER_TOKENS = 1024
 TERMS_TOKENS = 60
 CHECK_TOKENS = 64
@@ -52,7 +53,7 @@ def _upper_bound(text):
 
 @dataclass(frozen=True)
 class ModelContext:
-    size: int = 4096
+    size: int = DEFAULT_CONTEXT_SIZE
     count: Callable[[str], int] = _upper_bound
 
     @classmethod
@@ -60,7 +61,7 @@ class ModelContext:
         info = details.get("model_info", {})
         maximum = info.get(str(info.get("general.architecture")) + ".context_length")
         param = re.search(r"\bnum_ctx\s+(\d+)", details.get("parameters") or "")
-        configured = int(param[1]) if param else active or 4096
+        configured = int(param[1]) if param else active or DEFAULT_CONTEXT_SIZE
         size = min(int(n) for n in (configured, maximum, active) if n and int(n) > 0)
         if info.get("tokenizer.ggml.pre") == "llama-bpe":
             try:

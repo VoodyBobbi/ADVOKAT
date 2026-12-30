@@ -12,10 +12,10 @@ from docx.oxml.ns import qn
 from tests.chroma_temp import ChromaTemporaryDirectory
 
 with patch("dotenv.load_dotenv"):
-    from docx_reader import Block, read_docx
-    from document_index_manager import DocumentIndexManager
-    from legal_documents import chunk_document, locations, parse_act
-    from legal_search import references
+    from documents.docx_reader import Block, read_docx
+    from documents.references import references
+    from documents.structure import chunk_document, locations, parse_act
+    from search.index import DocumentIndexManager
 
 
 def make_docx(path, *lines):
@@ -180,8 +180,8 @@ class IndexTests(unittest.TestCase):
         self.assertEqual({d["meta"]["revision"] for d in self.index.all_docs.values()}, {"2021-03-02"})
         self.assertEqual(len(self.index.search("ст. 12")), 1)
         calls = self.embed.calls
-        with patch("document_index_manager.read_document", side_effect=AssertionError), \
-                patch("document_index_manager.BM25Plus.__init__", side_effect=AssertionError):
+        with patch("search.index.read_document", side_effect=AssertionError), \
+                patch("search.index.BM25Plus.__init__", side_effect=AssertionError):
             self.index.add_documents()
         self.assertEqual(self.embed.calls, calls)
         (self.root / "v3.docx").unlink()
@@ -204,7 +204,7 @@ class IndexTests(unittest.TestCase):
         self.assertIn("Другой текст", self.index.search("ст. 12")[0]["text"])
         self.law("b.docx", "", "Спорный текст")
         (self.root / "bad.docx").write_bytes(b"bad")
-        with self.assertLogs("document_index_manager", level="WARNING") as logs, self.assertRaises(RuntimeError):
+        with self.assertLogs("search.index", level="WARNING") as logs, self.assertRaises(RuntimeError):
             self.index.add_documents()
         self.assertIn("Конфликт", str(logs.output))
         self.assertIn("bad.docx", str(logs.output))
@@ -249,7 +249,7 @@ class IndexTests(unittest.TestCase):
         self.law("a.docx", "", "Первый текст")
         self.index.add_documents()
         original = self.index.manifest.read_bytes()
-        with patch("document_index_manager.EMBEDDING_MODEL", "other-model:latest"):
+        with patch("search.index.EMBEDDING_MODEL", "other-model:latest"):
             new = DocumentIndexManager(docs_path=self.root, chroma_path=self.root / "db",
                                        embedding_fn=FixedEmbedding())
             self.addCleanup(new.close)

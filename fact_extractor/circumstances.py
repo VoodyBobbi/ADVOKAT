@@ -1,7 +1,7 @@
 """Явные признаки из рассказа. Отсутствие сведений не равнозначно отрицанию."""
 import re
 
-from morphology import morph
+from search.morphology import morph
 
 from .driving import driving_facts
 from .money import extract_price
@@ -101,17 +101,27 @@ def item_question(text):
 
 
 def _argument(text, match, case):
-    """Ищем ближайшую именную группу в нужном падеже в пределах одного оборота."""
+    return next(_arguments(text, match, case), None)
+
+
+def _arguments(text, match, case):
+    """Ближайшая именная группа и её однородные члены в том же падеже."""
     analyzer = morph()
     if analyzer is None:
-        return None
-    left = re.split(r"[,;:.!?]", text[:match.start()])[-1]
-    right = re.split(r"[,;:.!?]", text[match.end():], maxsplit=1)[0]
+        return
+    left = re.split(r"[;:.!?]", text[:match.start()])[-1].replace(",", " , ")
+    right = re.split(r"[;:.!?]", text[match.end():], maxsplit=1)[0].replace(",", " , ")
     predicate = analyzer.parse(match[0])[0].tag
     for words, direction in ((right.split()[:8], 1), (left.split()[-8:], -1)):
         counted = False
+        found = False
         for i in (range(len(words)) if direction == 1 else reversed(range(len(words)))):
             word = words[i].strip("«»\"")
+            if word in {",", "и"}:
+                if not found:
+                    break
+                counted = False
+                continue
             parses = analyzer.parse(word)
             pos = parses[0].tag.POS
             if pos in {"VERB", "INFN", "CONJ", "PRTS"} or word == "не":
@@ -127,7 +137,7 @@ def _argument(text, match, case):
                 continue
             if i and analyzer.parse(words[i - 1])[0].tag.POS == "PREP":
                 continue
-            if word in {"ее", "его", "их"} and i + 1 < len(words):
+            if word in {"ее", "его", "их"} and i + 1 < len(words) and words[i + 1] != ",":
                 continue
             # В конструкции «предмет владельца похитили» владелец стоит в
             # родительном падеже, который у одушевлённых может совпасть с винительным.
@@ -145,12 +155,31 @@ def _argument(text, match, case):
                         continue
                 noun = parse.normal_form.replace("ё", "е")
                 if noun in _ITEMS:
-                    return noun
-                if noun in _PEOPLE or tag.POS == "NPRO" and noun in {"я", "ты", "мы", "вы"}:
-                    return "person"
-                if tag.POS in {"NOUN", "NPRO"}:
-                    return "unknown"
-    return None
+                    yield noun
+                elif noun in _PEOPLE or tag.POS == "NPRO" and noun in {"я", "ты", "мы", "вы"}:
+                    yield "person"
+                elif tag.POS in {"NOUN", "NPRO"}:
+                    yield "unknown"
+                else:
+                    continue
+                found = True
+                following = i + direction
+                if not 0 <= following < len(words) or words[following] not in {",", "и"}:
+                    return
+                break
+        if found:
+            return
+
+
+def _only_animal_targets(text):
+    """Вопрос о животном не должен заслонять другое нападение в том же рассказе."""
+    found = False
+    for action in _VIOLENT_ACT.finditer(text):
+        targets = set(_arguments(text, action, "accs"))
+        if not targets or not targets <= _ANIMALS:
+            return False
+        found = True
+    return found
 
 
 def _missing_property(text):
@@ -456,9 +485,8 @@ def extract_circumstances(text: str) -> dict:
     _damage(text, facts)
     _special_status(text, facts)
     _elements(text, facts)
-    if match := _VIOLENT_ACT.search(text):
-        if _argument(text, match, "accs") in _ANIMALS and not re.search(r"\bи\b", text[match.end():]):
-            facts["animal_harm"] = True
+    if _only_animal_targets(text):
+        facts["animal_harm"] = True
     if re.search(r"(?<!\bне )\b(?:погиб(?:ла|ли)?|умер(?:ла|ли)?|скончал(?:ся|ась|ись)|убил[аи]?)\b", text):
         facts["death"] = True
     if price := extract_price(text):

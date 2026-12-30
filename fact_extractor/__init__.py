@@ -2,7 +2,7 @@
 
 from .mt5_model import MT5FactExtractor
 from .query_builder import QueryBuilder
-from .training_logger import TrainingLogger
+from storage.training_logger import TrainingLogger
 
 __all__ = ["MT5FactExtractor", "QueryBuilder", "TrainingLogger"]
 

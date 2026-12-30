@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 
 from config import DB_PATH
-from db_logger import DatabaseLogger
+from storage.db_logger import DatabaseLogger
 
 
 def show_recent(logger: DatabaseLogger, limit: int):

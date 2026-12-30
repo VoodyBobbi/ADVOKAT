@@ -9,7 +9,8 @@ from tests.chroma_temp import ChromaTemporaryDirectory
 from tests.test_documents import FixedEmbedding, make_docx
 
 with patch("dotenv.load_dotenv"):
-    from document_index_manager import DocumentIndexManager, has_textual_basis
+    from search.index import DocumentIndexManager
+    from search.lexicon import has_textual_basis
 
 
 class CandidateSearchTests(unittest.TestCase):
@@ -80,7 +81,7 @@ class CandidateSearchTests(unittest.TestCase):
 
     def test_transient_ollama_failure_keeps_lexical_search(self):
         with patch.object(self.index.collection, "query", side_effect=ResponseError("GPU", 500)) as query, \
-                self.assertLogs("document_index_manager", level="WARNING"):
+                self.assertLogs("search.index", level="WARNING"):
             hits = self.search("Он подделал удостоверение.")
         self.assertEqual(query.call_count, 2)
         self.assertEqual(hits[0]["meta"]["article"], "43")

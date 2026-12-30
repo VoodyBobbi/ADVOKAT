@@ -1,7 +1,7 @@
 """Точные ограничения поиска по прямым ссылкам в вопросе пользователя."""
 import re
 
-from legal_documents import ISSUE, NUMBER, PART, REVISION, iso_date, locations, normalize, part_number
+from documents.structure import ISSUE, NUMBER, PART, REVISION, iso_date, locations, normalize, part_number
 
 # Сокращения источников не используются для расширения описания ситуации.
 CODES = {

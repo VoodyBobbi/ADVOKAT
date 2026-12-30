@@ -1,8 +1,8 @@
 """Структура фрагментов УК без БД и подключения к модели."""
 import unittest
 
-from docx_reader import Block
-from legal_documents import CODE_MAX_SIZE, CODE_OVERLAP, CODE_TARGET_SIZE, chunk_document, locations, norm_label
+from documents.docx_reader import Block
+from documents.structure import CODE_MAX_SIZE, CODE_OVERLAP, CODE_TARGET_SIZE, chunk_document, locations, norm_label
 
 
 HEADER = Block('"Уголовный кодекс Российской Федерации" от 13.06.1996 N 63-ФЗ\n(ред. от 02.12.2026)', "table")

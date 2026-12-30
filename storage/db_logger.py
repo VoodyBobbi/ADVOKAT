@@ -1,7 +1,4 @@
-"""
-Логирование всех взаимодействий с ботом в SQLite.
-Дневные выгрузки сохраняются в logs/ в папке проекта.
-"""
+"""История обращений в SQLite и ежедневные выгрузки в CSV."""
 import sqlite3
 from contextlib import closing
 import csv
@@ -9,14 +6,13 @@ from datetime import datetime, date, timedelta
 from typing import Optional
 from pathlib import Path
 
-from config import DB_PATH, PROJECT_DIR
-
-LOGS_DIR = PROJECT_DIR / "logs"
+from config import DB_PATH, LOGS_DIR
 
 
 class DatabaseLogger:
     def __init__(self, db_path: str | Path | None = None):
         self.db_path = Path(db_path or DB_PATH)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_database()
 
     def _init_database(self) -> None:

@@ -3,11 +3,11 @@ from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
-from tests.test_qualification import THEFT, statute
-from case_evidence import (Criterion, Status, cited, grounded, label, next_question,
-                           test_required as assess_required)
+from documents.provisions import articles
 from fact_extractor.semantics import Episode, Fragment, episodes, user_fragments
-from legal_provisions import articles
+from qualification.evidence import (Criterion, Status, cited, grounded, label, next_question,
+                                    safe_phrase, test_required as assess_required)
+from tests.test_qualification import THEFT, statute
 
 
 class EvidenceTests(unittest.TestCase):
@@ -26,6 +26,14 @@ class EvidenceTests(unittest.TestCase):
         self.link = Criterion("Принадлежность", Status.CONFIRMED, self.rule, fragments[1:], "link")
         self.unknown = Criterion("Место", Status.UNKNOWN, self.point, (), "qualifier",
                                  "Где это произошло?", 4)
+
+    def test_only_complete_previous_fine_questions_pass(self):
+        for act in ("аналогичное деяние", "неуплату алиментов"):
+            for detail in ("", " по тому же решению суда"):
+                question = f"Штраф назначили именно за {act}{detail}?"
+                self.assertTrue(safe_phrase(question, question=True))
+        self.assertFalse(safe_phrase("Штраф назначили именно за другое и теперь грозит новый штраф?", question=True))
+        self.assertFalse(safe_phrase("Штраф назначили именно за аналогичное деяние."))
 
     def test_exact_coordinates_of_point_and_note(self):
         self.assertTrue(cited(self.point, "uk"))

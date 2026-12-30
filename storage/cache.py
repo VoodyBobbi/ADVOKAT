@@ -1,9 +1,4 @@
-"""
-Кеш ответов на SQLite. Thread-safe, с TTL (время жизни записи).
-ВАЖНО: кеш работает только для вопросов БЕЗ контекста диалога —
-смотри логику в service.py, где кеш пропускается
-для пользователей с активной историей переписки.
-"""
+"""Кэш ответов SQLite с ограниченным сроком хранения для запросов без истории диалога."""
 import hashlib
 import sqlite3
 import time
@@ -19,6 +14,7 @@ class ResponseCache:
     def __init__(self, db_path: str | Path | None = None, ttl_seconds: int | None = None, *, version: str = ""):
         self.version = version
         self.db_path = Path(db_path or CACHE_DB_PATH)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.ttl = ttl_seconds if ttl_seconds is not None else CACHE_TTL_SECONDS
         self._lock = threading.Lock()
         self._init_db()

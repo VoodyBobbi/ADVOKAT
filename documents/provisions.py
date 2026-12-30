@@ -1,10 +1,9 @@
 """Диспозиции, квалифицирующие признаки и примечания с точной привязкой к источнику."""
 from dataclasses import dataclass, field
-import json
 import re
 
-from legal_documents import SECTION, locations, normalize
-from legal_search import is_commentary, is_criminal_code, source_filter
+from documents.references import is_commentary, is_criminal_code, source_filter
+from documents.structure import SECTION, locations, normalize
 
 
 def conditions(quote):
@@ -84,59 +83,3 @@ def articles(docs, query):
                 continue
             article.parts.append(Provision(doc, path, quote, norm))
     return list(found.values())
-
-
-class Assessment:
-    """Выводы с дословными основаниями и один следующий вопрос по приоритету."""
-
-    def __init__(self):
-        self.claims = []
-        self.sources = []
-        self.questions = {}
-
-    def add(self, provision, text, *, base=None, article_only=False, alternative=False, position=None):
-        if not provision or any(c["text"] == text and c["quote"] == provision.quote for c in self.claims):
-            return
-        source = {**provision.doc, "assessment": True, "path": provision.path,
-                  "article_only": article_only, "alternative": alternative}
-        if base and base is not provision:
-            source["base"] = base
-        if position is None:
-            position = len(self.sources)
-        self.sources.insert(position, source)
-        self.claims.insert(position, {"text": text, "quote": provision.quote})
-
-    def ask(self, priority, question, basis=None):
-        self.questions.setdefault(priority, (question, basis))
-
-    def exclude(self, provision, reason):
-        """Показываем, почему проверенная статья пока не подходит."""
-        self.add(provision, reason, article_only=True)
-        self.sources[-1]["excluded"] = True
-
-    def refine(self, provision, text, base, *, keep_reason=False):
-        """При наличии квалифицирующего признака заменяем исходный состав тем же эпизодом."""
-        for i, source in enumerate(self.sources):
-            if source["meta"] == base.doc["meta"] and source["path"] == base.path:
-                if keep_reason:
-                    text = self.claims[i]["text"].rstrip(".") + ". " + text
-                del self.sources[i]
-                del self.claims[i]
-                self.add(provision, text, base=base, position=i)
-                return
-        self.add(provision, text, base=base)
-
-    def result(self, asked=()):
-        if not self.claims:
-            return None
-        first = self.sources[0]
-        for key in sorted(self.questions):
-            question, basis = self.questions[key]
-            if question not in asked:
-                first["next_question"], first["question_basis"] = question, basis
-                break
-        # С моделью не обмениваемся метаданными. Фиксируем программный вывод до сериализации.
-        for i, (source, claim) in enumerate(zip(self.sources, self.claims, strict=True), 1):
-            source["ref"] = claim["ref"] = f"S{i}"
-            source["computed"] = (claim["ref"], claim["text"], claim["quote"])
-        return json.dumps({"claims": self.claims}, ensure_ascii=False), self.sources

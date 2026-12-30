@@ -2,13 +2,13 @@
 from dataclasses import dataclass
 import re
 
-from case_evidence import Criterion, Status
-from document_index_manager import has_textual_basis
+from documents.provisions import Provision, conditions
+from documents.structure import normalize
 from fact_extractor.circumstances import statements
 from fact_extractor.money import extract_price
-from legal_documents import normalize
-from legal_provisions import Provision, conditions
-from morphology import lemma
+from qualification.evidence import Criterion, Status, previous_penalty_question
+from search.lexicon import has_textual_basis
+from search.morphology import lemma
 
 
 def omission_evidence(provision, fragments):
@@ -78,13 +78,11 @@ def _recurrence(main, notes, text):
         (r"обязательн\w* работ", "Обязательные работы"), (r"\bштраф\w*", "Штраф"),
         (r"\bарест\w*", "Арест"), (r"\bнаказани\w*", "Наказание"),
     ] if re.search(pattern, text)), "")
-    act = "аналогичное деяние"
-    if "неуплат" in main.norm and "алимент" in text:
-        act = "неуплату алиментов"
-    if "решения суда" in main.norm and re.search(r"\bсуд(?:а|ом|ебн\w*)?\b", text):
-        act += " по тому же решению суда"
-    question = (f"{sanction} назначили именно за {act}?" if sanction else
-                f"Назначалось ли ранее административное наказание за {act}?")
+    question = previous_penalty_question(
+        sanction,
+        child_support="неуплат" in main.norm and "алимент" in text,
+        same_order="решения суда" in main.norm and bool(re.search(r"\bсуд(?:а|ом|ебн\w*)?\b", text)),
+    )
     yield Requirement("Основание прежнего наказания за аналогичное деяние", definition,
                       question=question, key="previous",
                       anchor=r"(?:за (?:такое же|то же|аналогичн|друг|иное|неуплат)|не (?:привлекал|наказывал)|"

@@ -4,15 +4,15 @@ import logging
 import re
 
 from config import MODEL_NAME
-from case_evidence import cited, grounded, label, safe_phrase
-from fact_extractor.semantics import invoke, record
-from context_budget import CHECK_TOKENS, ContextOverflow, DOCUMENT_RULE, data_block
+from documents.provisions import conditions
+from documents.references import codes, is_criminal_code, matches_norm, references, source_filter, without_references
+from documents.structure import NUMBER, REVISION, SECTION, iso_date, locations, norm_label, normalize
 from fact_extractor.dialog import reply_context
 from fact_extractor.money import ruble_values
-from legal_documents import NUMBER, REVISION, SECTION, iso_date, locations, norm_label, normalize
-from legal_provisions import conditions
-from legal_search import codes, is_criminal_code, matches_norm, references, source_filter, without_references
-from ollama_client import call_chat
+from llm.context_budget import CHECK_TOKENS, ContextOverflow, DOCUMENT_RULE, data_block
+from llm.ollama_client import call_chat
+from llm.structured import array, invoke, number, record, string
+from qualification.evidence import cited, grounded, label, safe_phrase
 
 logger = logging.getLogger(__name__)
 INDEPENDENT_CHECK = """Ты независимо проверяешь предварительный ответ по переданным фразам и цитатам УК.
@@ -41,8 +41,7 @@ CHECK_CASE = (
     "следующий вопрос, он должен прояснять существенное для нормы неизвестное условие. "
     'Верни {"valid":true} только при соблюдении всех требований. ' + DOCUMENT_RULE
 )
-VERDICT = {"type": "object", "properties": {"valid": {"type": "boolean"}},
-           "required": ["valid"], "additionalProperties": False}
+VERDICT = record(valid={"type": "boolean"})
 
 
 def answer_format(sources):
@@ -51,11 +50,7 @@ def answer_format(sources):
         "quote": {"type": "string"},
         "text": {"type": "string"},
     }
-    return {"type": "object", "properties": {"claims": {
-        "type": "array", "maxItems": 5, "items": {
-            "type": "object", "properties": fields, "required": list(fields), "additionalProperties": False,
-        }
-    }}, "required": ["claims"], "additionalProperties": False}
+    return record(claims=array(record(**fields), 5))
 
 
 def case_sentences(query, history=()):
@@ -66,14 +61,12 @@ def case_sentences(query, history=()):
 def case_format(sources, count, qualification=False):
     fields = {
         "ref": {"type": "string", "enum": [s["ref"] for s in sources] + ["none"]},
-        "fact": {"type": "integer", "minimum": 1, "maximum": count},
+        "fact": number(count, 1),
     }
     if qualification:
         max_parts = max(len(conditions(source["excerpt"])) for source in sources)
-        fields.update(element={"type": "integer", "minimum": 1, "maximum": max_parts},
-                      missing={"type": "integer", "minimum": 0, "maximum": max_parts},
-                      question={"type": "string", "maxLength": 180})
-    return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+        fields.update(element=number(max_parts, 1), missing=number(max_parts), question=string(180))
+    return record(**fields)
 
 
 def _case_claim(choice, sources, query, history):
@@ -88,7 +81,7 @@ def _case_claim(choice, sources, query, history):
         return None
     sentences = case_sentences(query, history if qualification else ())
     number = choice["fact"]
-    if source is None or type(number) is not int or not 1 <= number <= len(sentences):
+    if type(number) is not int or not 1 <= number <= len(sentences):
         return None
     heading = source["meta"]["heading"].splitlines()[-1]
     title = SECTION.sub("", heading).lstrip(" .:—–-")
@@ -267,8 +260,7 @@ class Validator:
             return False
         payload = {"факты": review.episode.inputs(), "ответ": review.lines, "вопрос": review.question,
                    "УК": [{"ссылка": label(p), "текст": p.quote} for p in review.sources]}
-        flag = {"type": "boolean"}
-        verdict = invoke(self.model, self.context, INDEPENDENT_CHECK, payload, record(valid=flag), 64)
+        verdict = invoke(self.model, self.context, INDEPENDENT_CHECK, payload, VERDICT, CHECK_TOKENS)
         logger.debug("Независимая проверка %s", verdict)
         return verdict["valid"] is True
 

@@ -6,17 +6,16 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-if __package__:
-    from .schema import INPUT_TOKENS, OUTPUT_TOKENS, TASK_PREFIX, TrainingExample
-else:  # Поддержка запуска командой python fact_extractor/training.py.
-    from schema import INPUT_TOKENS, OUTPUT_TOKENS, TASK_PREFIX, TrainingExample
+if not __package__:  # Прямой запуск файла из PyCharm без -m.
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from config import MT5_MODEL_DIR, TRAINING_DIR
+from fact_extractor.schema import INPUT_TOKENS, OUTPUT_TOKENS, TASK_PREFIX, TrainingExample
 
 logger = logging.getLogger(__name__)
 
-PROJECT_DIR = Path(__file__).resolve().parents[1]
-TRAINING_DIR = PROJECT_DIR / "training_data"
-MODEL_DIR = PROJECT_DIR / "models" / "mt5-finetuned"
-MODEL_NAME = "google/mt5-small"
+BASE_MODEL = "google/mt5-small"
 MIN_SAMPLES = 50
 MERGED_FILENAME = "_merged_dataset.jsonl"
 
@@ -63,7 +62,7 @@ def _encode(examples, tokenizer):
     return encoded
 
 
-def train(examples, model_name=MODEL_NAME, output_dir=MODEL_DIR, epochs=3):
+def train(examples, model_name=BASE_MODEL, output_dir=MT5_MODEL_DIR, epochs=3):
     """Дообучить модель и сохранить её вместе с тем же токенизатором для запуска бота."""
     import torch
     from torch.utils.data import DataLoader, random_split
@@ -133,7 +132,7 @@ def main(argv=None, training_dir=TRAINING_DIR) -> int:
     except (OSError, ValueError, RuntimeError) as exc:
         logger.error("Обучение или проверка прерваны. %s", exc)
         return 1
-    logger.info("Обучение завершено. Модель в %s. Перезапустите бота.", MODEL_DIR)
+    logger.info("Обучение завершено. Модель в %s. Перезапустите бота.", MT5_MODEL_DIR)
     return 0
 
 

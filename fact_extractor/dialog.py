@@ -1,10 +1,10 @@
 """Восстановление фактов одного случая из реплик пользователя, в том числе после перезапуска."""
 import re
 
-from morphology import morph
+from search.morphology import morph
 
 from .circumstances import extract_circumstances, item_question
-from .schema import HarmSeverity
+from .schema import GroupType, HarmSeverity, ViolenceDanger, Visibility
 
 DAMAGE_QUESTION = "Остались ли повреждения имущества после случившегося?"
 AGREEMENT_QUESTION = "Договорились ли участники заранее?"
@@ -186,12 +186,14 @@ def _short_reply(text, last_answer):
             if last_answer.endswith(question):
                 yes = re.split("[,.]", reply, maxsplit=1)[0] in {"да", "были", "было"}
                 if key == "danger":
-                    return {"violence_danger": "опасное для жизни" if yes else "не опасное для жизни"}
+                    danger = ViolenceDanger.DANGEROUS if yes else ViolenceDanger.NOT_DANGEROUS
+                    return {"violence_danger": danger.value}
                 if key == "open_taking":
-                    return {"open_taking": yes, "visibility": "видели" if yes else "не видели"}
+                    visibility = Visibility.SEEN if yes else Visibility.NOT_SEEN
+                    return {"open_taking": yes, "visibility": visibility.value}
                 return {key: yes}
     if last_answer.endswith(OWNER_QUESTION):
-        if reply in {"мне", "его", "моё", "мое", "гражданину", "человеку", "физическому лицу"}:
+        if reply in {"мне", "его", "мое", "гражданину", "человеку", "физическому лицу"}:
             return {"owner": "гражданин"}
     if last_answer.endswith(SIGNIFICANCE_QUESTION) and reply in {"никак", "незначительно"}:
         return {"significant_loss": False}
@@ -246,9 +248,9 @@ def case_facts(query, observed, history):
         if updates.get("expert_pending"):
             facts.pop("victim_harm_severity", None)
         if updates.get("agreement") is True:
-            updates["group_type"] = "группа лиц по предварительному сговору"
+            updates["group_type"] = GroupType.GROUP_BY_AGREEMENT.value
         if updates.get("agreement") is False:
-            updates["group_type"] = "группа лиц"
+            updates["group_type"] = GroupType.GROUP.value
         if updates.get("force_used") is False:
             events = [e for e in events if e["action"] not in {"толчок", "удар", "захват"}]
             facts.pop("instrument", None)

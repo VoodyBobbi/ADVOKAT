@@ -1,79 +1,27 @@
-"""
-Telegram-интерфейс: чистый диалог. Только сообщения - новый диалог или продолжение.
-"""
+"""Приём сообщений в Telegram, продолжение диалога и ежедневная выгрузка журнала."""
 import asyncio
 import logging
-import subprocess
-import sys
 import time
-import urllib.request
 from datetime import datetime, date, timedelta
 
 from telegram import Message, Update
+from telegram.constants import ChatAction, MessageLimit
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram.ext import Application, MessageHandler, filters, ContextTypes
+
+from config import TELEGRAM_BOT_TOKEN
+from llm.ollama_client import ensure_ollama
 from main import initialize_system
-from config import TELEGRAM_BOT_TOKEN, OLLAMA_URL
 
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
-    level=logging.INFO
-)
 logger = logging.getLogger(__name__)
-logging.getLogger("httpx").setLevel(logging.WARNING)
 
-# Последний запрос, на который Telegram принял весь ответ.
 DUPLICATE_INTERVAL = 3
 SEND_ATTEMPTS = 3
-_last_seen: dict[tuple[int, str], tuple[int, str, float, bool]] = {}
-
-# "awaiting" — после приветствия предложили выбор, "active" — уже в диалоге.
-_user_state: dict[str, str] = {}
 _GREETINGS = {"привет", "здравствуйте", "добрый день", "/start"}
 _CONTINUE = {"да", "конечно", "продолжим", "да продолжим", "давай продолжим",
              "продолжить", "прошлую", "прошлую ситуацию"}
 _NEW = {"нет", "новая", "новую", "другую", "новая ситуация", "новую ситуацию", "новый случай"}
 
-
-# ──────────────────────────────────────────────
-# Ollama авто-запуск
-# ──────────────────────────────────────────────
-
-def _is_ollama_running() -> bool:
-    try:
-        with urllib.request.urlopen(OLLAMA_URL, timeout=2):
-            return True
-    except OSError:
-        return False
-
-
-def _ensure_ollama(max_wait: float = 20.0):
-    if _is_ollama_running():
-        logger.info("Ollama уже запущен")
-        return
-    logger.info("Запускаю Ollama автоматически...")
-    kwargs = {}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    try:
-        subprocess.Popen(["ollama", "serve"],
-                         stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, **kwargs)
-    except FileNotFoundError:
-        raise RuntimeError("Ollama не найден. Проверь установку.")
-    waited = 0.0
-    while waited < max_wait:
-        if _is_ollama_running():
-            logger.info(f"Ollama поднялся за {waited:.1f} сек")
-            return
-        time.sleep(0.5)
-        waited += 0.5
-    raise RuntimeError(f"Ollama не ответил за {max_wait:.0f} сек")
-
-
-# ──────────────────────────────────────────────
-# Ежедневный экспорт в 00:00
-# ──────────────────────────────────────────────
 
 async def _daily_export(app: Application):
     while True:
@@ -88,21 +36,18 @@ async def _daily_export(app: Application):
                 yesterday = date.today() - timedelta(days=1)
                 result = service.logger.export_daily_csv(for_date=yesterday)
                 if result:
-                    logger.info(f"✅ Логи за {yesterday} экспортированы: {result}")
+                    logger.info("Журнал за %s выгружен в %s", yesterday, result)
                 else:
-                    logger.info(f"⚠️ Нет логов для экспорта за {yesterday}")
-            except Exception as e:
-                logger.error(f"❌ Ошибка при экспорте логов: {e}", exc_info=True)
+                    logger.info("За %s нет записей для выгрузки", yesterday)
+            except Exception:
+                logger.exception("Не удалось выгрузить журнал")
 
-
-# ──────────────────────────────────────────────
-# Обработка сообщений
-# ──────────────────────────────────────────────
 
 async def _reply(message: Message, text: str) -> bool:
     """Повторяем только ту часть ответа, которую Telegram не подтвердил."""
-    for offset in range(0, len(text), 4096):
-        part = text[offset:offset + 4096]
+    limit = MessageLimit.MAX_TEXT_LENGTH
+    for offset in range(0, len(text), limit):
+        part = text[offset:offset + limit]
         for attempt in range(1, SEND_ATTEMPTS + 1):
             try:
                 await message.reply_text(part)
@@ -137,37 +82,37 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     service = context.bot_data["service"]
-    dialog = (message.chat_id, user_id)
-    state = _user_state.get(user_id)
+    awaiting_choice = context.bot_data.setdefault("awaiting_choice", set())
+    last_seen = context.bot_data.setdefault("last_seen", {})
     choice = " ".join(query.casefold().strip("!?. ").replace(",", " ").split())
 
     if choice in _GREETINGS:
         if service.logger.get_history(user_id, limit=1):
-            _user_state[user_id] = "awaiting"
+            awaiting_choice.add(user_id)
             await _reply(
                 message,
                 "С возвращением. Продолжим обсуждение прошлой ситуации "
                 "или расскажете о новом случае?"
             )
         else:
-            _user_state[user_id] = "active"
+            awaiting_choice.discard(user_id)
             await _reply(message, "Опишите, что произошло. Я сопоставлю факты с загруженным УК РФ "
                                   "и при необходимости задам уточняющий вопрос.")
         return
 
     # Выбором считается только целая реплика. Описание передаём сервису без изменений.
-    _user_state[user_id] = "active"
-    if state == "awaiting":
+    if user_id in awaiting_choice:
+        awaiting_choice.remove(user_id)
         if choice in _CONTINUE:
             await _reply(message, "Хорошо, продолжаем. Что изменилось или что хотите уточнить?")
             return
         if choice in _NEW:
             service.clear_user_memory(user_id)
-            _last_seen.pop(dialog, None)
+            last_seen.pop(user_id, None)
             await _reply(message, "Понял. Опишите новую ситуацию.")
             return
 
-    previous = _last_seen.get(dialog)
+    previous = last_seen.get(user_id)
     if previous:
         message_id, text, sent_at, awaiting_reply = previous
         # Два разных ответа «Да» могут относиться к двум последовательным вопросам.
@@ -177,12 +122,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _reply(message, "Ответ на этот вопрос уже отправлен.")
             return
 
-    # ── Обычный диалог ──
     async def keep_typing():
         while True:
-            await context.bot.send_chat_action(
-                chat_id=message.chat_id, action="typing"
-            )
+            await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.TYPING)
             await asyncio.sleep(4)
 
     typing_task = asyncio.create_task(keep_typing())
@@ -207,21 +149,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not answer or not answer.strip():
         await _reply(message, "Не удалось обработать сообщение. Попробуйте отправить его ещё раз.")
     elif await _reply(message, answer):
-        _last_seen[dialog] = (message.message_id, query, time.monotonic(), answer.rstrip().endswith("?"))
+        last_seen[user_id] = (message.message_id, query, time.monotonic(), answer.rstrip().endswith("?"))
         logger.info("Telegram принял ответ на сообщение %s за %.2f с",
                     message.message_id, time.perf_counter() - t0)
 
 
-# ──────────────────────────────────────────────
-# Запуск
-# ──────────────────────────────────────────────
-
 def run_bot():
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     if not TELEGRAM_BOT_TOKEN:
         raise ValueError("TELEGRAM_BOT_TOKEN не задан в .env")
 
     try:
-        _ensure_ollama()
+        ensure_ollama()
         query_service = initialize_system()
     except Exception as exc:
         logger.error("Запуск остановлен. %s", exc)
@@ -247,4 +186,5 @@ def run_bot():
 
 
 if __name__ == "__main__":
+    logging.basicConfig(format="%(asctime)s [%(levelname)s] %(name)s — %(message)s", level=logging.INFO)
     run_bot()

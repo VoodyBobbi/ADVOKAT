@@ -3,22 +3,22 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tests.chroma_temp import ChromaTemporaryDirectory
-from tests.test_qualification import COURTYARD, SHOP
-from tests.test_engine import FAMILY
-from cache import ResponseCache
+from application.rag import RAGAssistant
+from application.service import QueryService
+from application.validator import Validator
 from config import DOCS_PATH
-from db_logger import DatabaseLogger
-from document_index_manager import DocumentIndexManager
-from ollama_client import discover_context, ensure_advokat_model
-from rag import RAGAssistant
-from service import QueryService
-from validator import Validator
+from llm.ollama_client import discover_context, ensure_model
+from search.index import DocumentIndexManager
+from storage.cache import ResponseCache
+from storage.db_logger import DatabaseLogger
+from tests.chroma_temp import ChromaTemporaryDirectory
+from tests.test_engine import FAMILY
+from tests.test_qualification import COURTYARD, SHOP
 
 
 class LocalCodeTest(unittest.TestCase):
     def test_followups(self):
-        ensure_advokat_model()
+        ensure_model()
         with ChromaTemporaryDirectory() as index_dir, tempfile.TemporaryDirectory() as state:
             index = DocumentIndexManager(docs_path=DOCS_PATH, chroma_path=index_dir, require_uk=True)
             try:

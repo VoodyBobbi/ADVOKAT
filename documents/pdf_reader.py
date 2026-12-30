@@ -8,8 +8,8 @@ import subprocess
 import sys
 import unicodedata
 
-from docx_reader import Block
-from legal_documents import SECTION
+from documents.docx_reader import Block
+from documents.structure import SECTION
 
 logger = logging.getLogger(__name__)
 

@@ -3,13 +3,13 @@ import logging
 import re
 import time
 
-from context_budget import ContextOverflow
+from application.validator import INSUFFICIENT
+from documents.references import codes
 from fact_extractor.circumstances import extract_circumstances, item_question
-from fact_extractor.dialog import extract_topic_reset_query as _extract_topic_reset_query
+from fact_extractor.dialog import extract_topic_reset_query
 from fact_extractor.query_builder import QueryBuilder
-from legal_search import codes
-from qualification import NO_MATCH, is_case, qualify
-from validator import INSUFFICIENT
+from llm.context_budget import ContextOverflow
+from qualification.engine import NO_MATCH, is_case, qualify
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +89,7 @@ class QueryService:
 
     def answer_query(self, query, user_id, username, source):
         started = time.monotonic()
-        reset, query = _extract_topic_reset_query(query)
+        reset, query = extract_topic_reset_query(query)
         if reset:
             self.clear_user_memory(user_id)
             if not query:

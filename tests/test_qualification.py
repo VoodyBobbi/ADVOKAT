@@ -6,18 +6,18 @@ import unittest
 from unittest.mock import Mock, patch
 
 with patch("dotenv.load_dotenv"):
-    from cache import ResponseCache
-    from context_budget import ModelContext
-    from db_logger import DatabaseLogger
-    from docx_reader import Block
+    from application.rag import RAGAssistant
+    from application.service import QueryService
+    from application.validator import INSUFFICIENT, Validator
+    from documents.docx_reader import Block
+    from documents.references import select_ids
+    from documents.structure import chunk_document, locations, norm_label
     from fact_extractor.circumstances import extract_circumstances
     from fact_extractor.dialog import case_facts
     from fact_extractor.money import extract_price, exceeds, ruble_values
-    from legal_documents import chunk_document, locations, norm_label
-    from legal_search import select_ids
-    from rag import RAGAssistant
-    from service import QueryService
-    from validator import INSUFFICIENT, Validator
+    from llm.context_budget import ModelContext
+    from storage.cache import ResponseCache
+    from storage.db_logger import DatabaseLogger
 
 
 THEFT = (
@@ -86,8 +86,8 @@ class CalculatorTests(unittest.TestCase):
         self.ctx = ModelContext(8192, len)
         self.index = Mock(has_uk=True)
         self.index.all_docs = statute(THEFT + ASSAULT)
-        self.check = self.enterContext(patch("validator.call_chat", return_value='{"valid":true}'))
-        self.llm = self.enterContext(patch("rag.call_chat", side_effect=AssertionError("лишняя генерация")))
+        self.check = self.enterContext(patch("application.validator.call_chat", return_value='{"valid":true}'))
+        self.llm = self.enterContext(patch("application.rag.call_chat", side_effect=AssertionError("лишняя генерация")))
         self.service = self.start()
 
     def start(self):

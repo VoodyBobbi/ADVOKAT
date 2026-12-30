@@ -6,8 +6,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from lxml import etree, html
 
-from docx_reader import Block, read_docx
-from pdf_reader import read_pdf
+from documents.docx_reader import Block, read_docx
+from documents.pdf_reader import read_pdf
 
 EXTENSIONS = {".doc", ".docx", ".docm", ".dot", ".dotx", ".dotm", ".rtf", ".pdf",
               ".odt", ".xml", ".htm", ".html", ".txt"}

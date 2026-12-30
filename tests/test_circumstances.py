@@ -2,11 +2,21 @@ import unittest
 
 from fact_extractor.circumstances import extract_circumstances
 from fact_extractor.query_builder import QueryBuilder
-from case_analysis import assess_case, eligible_candidate
+from qualification.analysis import assess_case, eligible_candidate
 from tests.test_qualification import THEFT, statute
 
 
 class CircumstancesTests(unittest.TestCase):
+    def test_animal_harm_requires_only_animal_targets(self):
+        for text in ("Ударил кошку и ушёл.", "Ударил кошку и собаку.", "Кошку ударили. Я позвонил и вызвал врача.",
+                     "Ударил кошку. Потом ударил собаку.", "Ударил кошку, но меня не ударил."):
+            with self.subTest(text=text):
+                self.assertTrue(extract_circumstances(text).get("animal_harm"))
+        for text in ("Ударил кошку и меня.", "Ударил кошку. Потом ударил меня.", "Меня и кошку ударили.",
+                     "Ударил кошку, собаку и соседа.", "Ударил кошку и ударил человека.", "Кошку не ударили."):
+            with self.subTest(text=text):
+                self.assertNotIn("animal_harm", extract_circumstances(text))
+
     def test_taking_keeps_the_method_open(self):
         for text in ("Я украл собаку у соседа.", "Похитили коня.", "Котёнка украли.", "У меня украли шапку и машину.",
                      "Взял щенка и утащил его."):

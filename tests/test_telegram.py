@@ -11,8 +11,6 @@ with patch("dotenv.load_dotenv"):
 
 class TelegramDialogTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.enterContext(patch.dict(telegram_bot._user_state, clear=True))
-        self.enterContext(patch.dict(telegram_bot._last_seen, clear=True))
         self.service = Mock()
         self.service.logger.get_history.return_value = [("Прошлый вопрос", None, "")]
         self.service.answer_query.return_value = "Ответ по ситуации"

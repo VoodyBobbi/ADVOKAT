@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from docx_reader import Block
+from documents.docx_reader import Block
 
 MAX_CHUNK_SIZE = 1500
 OVERLAP = 150

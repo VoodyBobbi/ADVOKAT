@@ -3,16 +3,17 @@ from dataclasses import dataclass
 import logging
 import re
 
-from case_candidates import candidates, related_norms
-from case_evidence import (Criterion, Status, cited, grounded, label, next_question, repeated,
-                           safe_phrase, test_required)
-from context_budget import ContextOverflow, data_block
-from fact_extractor.semantics import Episode, episodes, invoke, record, string, user_fragments
-from general_part import explicit_barriers, select_general
-from legal_documents import norm_label, normalize
-from legal_provisions import articles
-from legal_search import references
-from norm_conditions import assess, omission_evidence, requirements, short_reason
+from documents.provisions import articles
+from documents.references import references
+from documents.structure import norm_label, normalize
+from fact_extractor.semantics import Episode, episodes, user_fragments
+from llm.context_budget import ContextOverflow, data_block
+from llm.structured import invoke, record, string
+from qualification.candidates import candidates, related_norms
+from qualification.evidence import (Criterion, Status, cited, grounded, label, next_question, repeated,
+                                    safe_phrase, test_required)
+from qualification.general_part import explicit_barriers, is_liability_basis, select_general
+from qualification.norm_conditions import assess, omission_evidence, requirements, short_reason
 
 logger = logging.getLogger(__name__)
 
@@ -280,8 +281,7 @@ def qualify(index, model, context, query, history, hints, validator):
     """Отобрать гипотезы заново и независимо проверить вывод для каждого эпизода."""
     book = articles(index.all_docs, "")
     principle = next((p for a in book for p in a.parts if not p.doc["meta"].get("special_part")
-                      and "основанием уголовной ответственности" in p.norm
-                      and "все признаки состава" in p.norm), None)
+                      and is_liability_basis(p)), None)
     if not principle:
         return False, "В загруженном УК не найдено основание уголовной ответственности. Проверьте полноту документа."
     fragments = user_fragments(query, history)

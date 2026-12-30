@@ -4,12 +4,12 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from cache import ResponseCache
-from db_logger import DatabaseLogger
+from application.rag import RAGAssistant
+from application.service import QueryService
 from fact_extractor.dialog import INJURY_QUESTION, PRICE_QUESTION, extract_topic_reset_query
 from fact_extractor.semantics import user_fragments
-from rag import RAGAssistant
-from service import QueryService
+from storage.cache import ResponseCache
+from storage.db_logger import DatabaseLogger
 
 
 class DialogHistoryTests(unittest.TestCase):
@@ -18,7 +18,7 @@ class DialogHistoryTests(unittest.TestCase):
         self.log = DatabaseLogger(state / "logs.db")
         self.cache = ResponseCache(state / "cache.db", version="test")
         self.question = PRICE_QUESTION
-        self.qualify = self.enterContext(patch("service.qualify", side_effect=self.capture))
+        self.qualify = self.enterContext(patch("application.service.qualify", side_effect=self.capture))
         self.restart()
 
     def capture(self, index, model, context, query, history, hints, validator):

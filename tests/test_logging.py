@@ -10,8 +10,8 @@ import unittest
 from unittest.mock import patch
 
 with patch("dotenv.load_dotenv"):
-    from cache import ResponseCache
-    from db_logger import DatabaseLogger
+    from storage.cache import ResponseCache
+    from storage.db_logger import DatabaseLogger
     import show_logs
 
 
@@ -21,7 +21,7 @@ class LogTests(unittest.TestCase):
         self.path = root / "configured.db"
         self.exports = root / "exports"
         self.enterContext(patch.object(show_logs, "DB_PATH", self.path))
-        self.enterContext(patch("db_logger.LOGS_DIR", self.exports))
+        self.enterContext(patch("storage.db_logger.LOGS_DIR", self.exports))
 
     @staticmethod
     def cli(*args):
@@ -68,7 +68,7 @@ class LogTests(unittest.TestCase):
         self.assertNotIn("Сегодня", Path(past).read_text(encoding="utf-8"))
 
     def test_cache_expires_on_time_and_prunes_on_restart(self):
-        with patch("cache.time.time", return_value=100) as now:
+        with patch("storage.cache.time.time", return_value=100) as now:
             cache = ResponseCache(self.path, ttl_seconds=10)
             cache.set("старое", "ответ")
             now.return_value = 109
